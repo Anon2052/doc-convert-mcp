@@ -8,11 +8,11 @@ from __future__ import annotations
 import asyncio
 import collections
 import ipaddress
-from contextlib import AsyncExitStack, asynccontextmanager
 import logging
 import os
 import threading
 import time
+from contextlib import AsyncExitStack, asynccontextmanager
 
 from fastapi import FastAPI, File, Request, UploadFile
 from fastapi.responses import JSONResponse
@@ -112,8 +112,7 @@ def _client_ip_from_scope(scope) -> str:  # noqa: ANN001, ANN202
     because the header is honored only for verifiably Cloudflare peers.
     """
     headers = {
-        k.decode("latin-1").lower(): v.decode("latin-1")
-        for k, v in scope.get("headers", [])
+        k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])
     }
     client = scope.get("client")
     peer = client[0] if client else ""
@@ -272,9 +271,7 @@ async def _read_upload_capped(file: UploadFile, max_bytes: int = MAX_UPLOAD_BYTE
             break
         total += len(chunk)
         if total > max_bytes:
-            raise ConversionError(
-                f"upload: {total} bytes exceeds {max_bytes} byte limit"
-            )
+            raise ConversionError(f"upload: {total} bytes exceeds {max_bytes} byte limit")
         chunks.append(chunk)
     return b"".join(chunks)
 
@@ -334,9 +331,7 @@ def create_app(rate_limit: str | None = None) -> FastAPI:
     tool_asgis: dict[str, object] = {}
     lifespans = [mcp_lifespan]
     for tool_name, tool_srv in TOOL_SERVERS.items():
-        tool_asgi = tool_srv.http_app(
-            path="/", transport="streamable-http", stateless_http=True
-        )
+        tool_asgi = tool_srv.http_app(path="/", transport="streamable-http", stateless_http=True)
         lifespans.append(tool_asgi.lifespan)  # capture BEFORE wrapping
         tool_asgis[tool_name] = _McpRateLimitMiddleware(
             tool_asgi, _parse_per_minute(limit), _mcp_scope_key
@@ -473,9 +468,7 @@ def create_app(rate_limit: str | None = None) -> FastAPI:
         video_path = os.environ.get("DEMO_VIDEO_PATH", "/app/demo-walkthrough.mp4")
         if not os.path.isfile(video_path):
             return Response(status_code=404, content="not found", media_type="text/plain")
-        return FileResponse(
-            video_path, media_type="video/mp4", filename="demo-walkthrough.mp4"
-        )
+        return FileResponse(video_path, media_type="video/mp4", filename="demo-walkthrough.mp4")
 
     # --- Brand icon (directory / tracker credibility) -----------------------
     # Public, always free (both paths are in EXEMPT_PREFIXES in x402.py):

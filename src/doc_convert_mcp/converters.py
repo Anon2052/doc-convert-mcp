@@ -161,17 +161,14 @@ def _guard_zip(data: bytes, label: str) -> None:
         raise ConversionError(f"{label}: unreadable workbook ({exc})") from exc
     entries = zf.infolist()
     if len(entries) > MAX_ZIP_ENTRIES:
-        raise ConversionError(
-            f"{label}: zip has {len(entries)} entries (max {MAX_ZIP_ENTRIES})"
-        )
+        raise ConversionError(f"{label}: zip has {len(entries)} entries (max {MAX_ZIP_ENTRIES})")
     total_uncompressed = 0
     for info in entries:
         size = info.file_size
         total_uncompressed += size
         if total_uncompressed > MAX_ZIP_UNCOMPRESSED_BYTES:
             raise ConversionError(
-                f"{label}: uncompressed zip contents exceed "
-                f"{MAX_ZIP_UNCOMPRESSED_BYTES} byte limit"
+                f"{label}: uncompressed zip contents exceed {MAX_ZIP_UNCOMPRESSED_BYTES} byte limit"
             )
         # Per-entry compression ratio catches a single giant entry hiding
         # inside an otherwise-small archive. Skip tiny/directory entries.
@@ -242,9 +239,7 @@ def parse_spreadsheet(data: bytes, filename: str) -> str:
                 cells = []
                 for cell in trow.getElementsByType(_OdfTableCell):
                     paras = [
-                        "".join(
-                            n.data for n in p.childNodes if n.nodeType == n.TEXT_NODE
-                        )
+                        "".join(n.data for n in p.childNodes if n.nodeType == n.TEXT_NODE)
                         for p in cell.getElementsByType(_odf_text.P)
                     ]
                     cells.append(" ".join(paras))
@@ -254,8 +249,7 @@ def parse_spreadsheet(data: bytes, filename: str) -> str:
             sections.append(f"## Sheet: {name}\n\n{_rows_to_markdown(rows)}")
         return "\n\n".join(sections) if sections else "_[workbook has no sheets]_"
     raise ConversionError(
-        f"spreadsheet: unsupported extension '.{ext}' "
-        "(supported: .csv, .xlsx, .xlsm, .xls, .ods)"
+        f"spreadsheet: unsupported extension '.{ext}' (supported: .csv, .xlsx, .xlsm, .xls, .ods)"
     )
 
 
@@ -505,9 +499,7 @@ def _require_zip(data: bytes, label: str) -> None:
     try:
         zipfile.ZipFile(io.BytesIO(data)).close()
     except zipfile.BadZipFile as exc:
-        raise ConversionError(
-            f"{label}: unreadable document (not a valid zip package)"
-        ) from exc
+        raise ConversionError(f"{label}: unreadable document (not a valid zip package)") from exc
 
 
 def _decode_text(data: bytes) -> str:
@@ -543,8 +535,7 @@ def docx_to_markdown(data: bytes) -> str:
         elif child.tag.endswith("}tbl"):
             table = _DocxTable(child, doc)
             rows = [
-                [cell.text.replace("\n", " ").strip() for cell in row.cells]
-                for row in table.rows
+                [cell.text.replace("\n", " ").strip() for cell in row.cells] for row in table.rows
             ]
             rows = [r for r in rows if any(r)]
             if rows:
@@ -626,9 +617,7 @@ def epub_to_text(data: bytes) -> str:
         try:
             opf = _SafeET.fromstring(zf.read(opf_path))
         except Exception as exc:
-            raise ConversionError(
-                f"EPUB: unreadable package document ({exc})"
-            ) from exc
+            raise ConversionError(f"EPUB: unreadable package document ({exc})") from exc
         manifest: dict[str, str] = {}
         spine: list[str] = []
         for el in opf.iter():
@@ -746,10 +735,7 @@ def convert_document(data: bytes, filename: str) -> str:
         return pdf_to_markdown(data)
     supported = ", ".join(SUPPORTED_DOCUMENT_EXTENSIONS)
     if ext:
-        raise ConversionError(
-            f"document: unsupported extension '.{ext}' (supported: {supported})"
-        )
+        raise ConversionError(f"document: unsupported extension '.{ext}' (supported: {supported})")
     raise ConversionError(
-        f"document: cannot determine type from filename {filename!r} "
-        f"(supported: {supported})"
+        f"document: cannot determine type from filename {filename!r} (supported: {supported})"
     )

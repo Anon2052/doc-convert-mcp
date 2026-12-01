@@ -578,9 +578,7 @@ def _log_extension_responses(resp: httpx.Response, operation: str) -> None:
                     bazaar.get("rejectedReason"),
                 )
             else:
-                log.warning(
-                    "x402 %s: bazaar discovery status=%s", operation, bazaar.get("status")
-                )
+                log.warning("x402 %s: bazaar discovery status=%s", operation, bazaar.get("status"))
     except Exception:  # noqa: BLE001 — belt and braces: never raise into payments
         log.warning("x402 %s: EXTENSION-RESPONSES logging failed", operation, exc_info=True)
 
@@ -970,7 +968,7 @@ def _bazaar_target(resource: str, description: str) -> tuple[str, dict, str] | N
     # Paid aliases carry the same tool as their main route; strip the
     # /paid/ prefix so /paid/* 402s get the same bazaar metadata.
     if path.startswith("/paid/"):
-        path = "/" + path[len("/paid/"):]
+        path = "/" + path[len("/paid/") :]
     route = _BAZAAR_ROUTES.get(path)
     if route is not None:
         return "rest", route, route["tool"]
@@ -1205,7 +1203,6 @@ CHALLENGE_MESSAGE_MULTI = (
 FACILITATOR_DOWN_MESSAGE = "Payment verification is temporarily unavailable; try again."
 
 
-
 def _https_url(url: str) -> str:
     """Canonical public URL for the v2 resource object (proxy sees http)."""
     parts = urllib.parse.urlsplit(url)
@@ -1238,9 +1235,7 @@ def v2_accepts_entry(requirements: dict) -> dict:
 
 def challenge_headers(content: dict) -> dict:
     """x402 v2 delivery headers for a challenge body (both conventions)."""
-    encoded = base64.b64encode(
-        json.dumps(content, separators=(",", ":")).encode()
-    ).decode()
+    encoded = base64.b64encode(json.dumps(content, separators=(",", ":")).encode()).decode()
     return {"PAYMENT-REQUIRED": encoded, "WWW-Authenticate": "x402"}
 
 
@@ -1673,7 +1668,11 @@ class X402PaymentMiddleware(BaseHTTPMiddleware):
         path = request.url.path
         if any(path == p or path.startswith(p + "/") for p in EXEMPT_PREFIXES):
             return await call_next(request)
-        if _is_mcp_path(path) and request.method == "GET" and not path.startswith(PAID_ROUTE_PREFIX):
+        if (
+            _is_mcp_path(path)
+            and request.method == "GET"
+            and not path.startswith(PAID_ROUTE_PREFIX)
+        ):
             # MCP discovery/info GETs stay free on the free surface; tool
             # calls are POST. On the always-paid surface a GET is answered
             # with the 402 challenge instead (2026-11-21 challenge-ordering
@@ -1931,7 +1930,8 @@ def warn_if_payments_misconfigured() -> None:
                 log.warning(
                     "X402 payments LIVE against the DEFAULT facilitator "
                     "(https://x402.org/facilitator — Base Sepolia testnet ONLY, not mainnet). "
-                    "For Base mainnet, set X402_FACILITATOR_URL to the CDP facilitator with CDP keys."
+                    "For Base mainnet, set X402_FACILITATOR_URL to the CDP facilitator "
+                    "with CDP keys."
                 )
             else:
                 log.warning(
