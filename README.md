@@ -1,5 +1,7 @@
 # doc-convert-mcp
 
+[![doc-convert-mcp MCP connector – tool definition quality and endpoint health on Glama](https://glama.ai/mcp/connectors/dev.ioconnex/doc-convert-mcp/badges/score.svg)](https://glama.ai/mcp/connectors/dev.ioconnex/doc-convert-mcp)
+
 Document conversion as an MCP server (streamable HTTP) plus a thin REST API.
 Built for AI agents — and Muse in particular — that need to turn messy files
 into clean text: PDFs to Markdown, images to text (OCR), spreadsheets to
