@@ -133,7 +133,12 @@ def test_tier1_names_produce_no_accepts_entry(monkeypatch):
 
     accepts = body["accepts"]
     assert isinstance(accepts, list) and len(accepts) == 2
-    assert {entry["network"] for entry in accepts} == {"base", "solana"}
+    # Nov 21 v2 challenge: accepts networks are CAIP-2; the v1
+    # paymentRequirements list below still uses plain "base"/"solana".
+    assert {entry["network"] for entry in accepts} == {
+        "eip155:8453",
+        x402_mod.SOLANA_CAIP2,
+    }
     requirements = body["paymentRequirements"]
     assert isinstance(requirements, list) and len(requirements) == 2
     assert {entry["network"] for entry in requirements} == {"base", "solana"}
@@ -212,9 +217,10 @@ def test_default_base_only_behaviour_unchanged(monkeypatch):
 
     xc = TestClient(create_app())
     body = xc.post("/convert/pdf", files=_pdf_files()).json()
-    # Single-network challenge shape, exactly as before.
-    assert isinstance(body["accepts"], dict)
-    assert body["accepts"]["network"] == "base"
+    # Single-network challenge shape, exactly as before (v2 form:
+    # accepts is a one-entry list, CAIP-2 network).
+    assert isinstance(body["accepts"], list) and len(body["accepts"]) == 1
+    assert body["accepts"][0]["network"] == "eip155:8453"
     assert isinstance(body["paymentRequirements"], dict)
     assert body["paymentRequirements"]["network"] == "base"
 
@@ -232,8 +238,9 @@ def test_hypothetical_tier1_payto_env_creates_no_leg(monkeypatch):
 
     xc = TestClient(create_app())
     body = xc.post("/convert/pdf", files=_pdf_files()).json()
-    assert isinstance(body["accepts"], dict)
-    assert body["accepts"]["network"] == "base"
+    # Nov 21 v2 form: accepts is a one-entry list, CAIP-2 network.
+    assert isinstance(body["accepts"], list) and len(body["accepts"]) == 1
+    assert body["accepts"][0]["network"] == "eip155:8453"
     assert isinstance(body["paymentRequirements"], dict)
     assert body["paymentRequirements"]["network"] == "base"
     for tier1 in TIER1_NETWORKS:

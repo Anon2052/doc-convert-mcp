@@ -10,6 +10,8 @@ import csv
 import html.parser
 import io
 import ipaddress
+import json
+import posixpath
 import socket
 import time
 import urllib.parse
@@ -18,11 +20,23 @@ from typing import NamedTuple
 
 import httpcore
 import httpx
+import xlrd
+from defusedxml import ElementTree as _SafeET
+from docx import Document as _DocxDocument
+from docx.table import Table as _DocxTable
+from docx.text.paragraph import Paragraph as _DocxParagraph
+from odf import text as _odf_text
+from odf.opendocument import load as _odf_load
+from odf.table import Table as _OdfTable
+from odf.table import TableCell as _OdfTableCell
+from odf.table import TableRow as _OdfTableRow
 from openpyxl import load_workbook
 from PIL import Image, UnidentifiedImageError
+from pptx import Presentation as _PptxPresentation
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 from pytesseract import TesseractNotFoundError, image_to_string
+from striprtf.striprtf import rtf_to_text as _rtf_extract
 
 MAX_FILE_BYTES = 25 * 1024 * 1024  # 25 MB per input file
 MAX_PDF_PAGES = 100
@@ -147,14 +161,17 @@ def _guard_zip(data: bytes, label: str) -> None:
         raise ConversionError(f"{label}: unreadable workbook ({exc})") from exc
     entries = zf.infolist()
     if len(entries) > MAX_ZIP_ENTRIES:
-        raise ConversionError(f"{label}: zip has {len(entries)} entries (max {MAX_ZIP_ENTRIES})")
+        raise ConversionError(
+            f"{label}: zip has {len(entries)} entries (max {MAX_ZIP_ENTRIES})"
+        )
     total_uncompressed = 0
     for info in entries:
         size = info.file_size
         total_uncompressed += size
         if total_uncompressed > MAX_ZIP_UNCOMPRESSED_BYTES:
             raise ConversionError(
-                f"{label}: uncompressed zip contents exceed {MAX_ZIP_UNCOMPRESSED_BYTES} byte limit"
+                f"{label}: uncompressed zip contents exceed "
+                f"{MAX_ZIP_UNCOMPRESSED_BYTES} byte limit"
             )
         # Per-entry compression ratio catches a single giant entry hiding
         # inside an otherwise-small archive. Skip tiny/directory entries.
@@ -192,8 +209,53 @@ def parse_spreadsheet(data: bytes, filename: str) -> str:
             sections.append(f"## Sheet: {ws.title}\n\n{_rows_to_markdown(rows)}")
         wb.close()
         return "\n\n".join(sections) if sections else "_[workbook has no sheets]_"
+    if ext == "xls":
+        try:
+            book = xlrd.open_workbook(file_contents=data)
+        except Exception as exc:
+            raise ConversionError(f"spreadsheet: unreadable workbook ({exc})") from exc
+        sections = []
+        for idx in range(book.nsheets):
+            sheet = book.sheet_by_index(idx)
+            rows = []
+            for r in range(sheet.nrows):
+                row = []
+                for c in range(sheet.ncols):
+                    value = sheet.cell_value(r, c)
+                    if isinstance(value, float) and value.is_integer():
+                        value = int(value)
+                    row.append("" if value is None else str(value))
+                rows.append(row)
+            rows = [r for r in rows if any(c.strip() for c in r)]
+            sections.append(f"## Sheet: {sheet.name}\n\n{_rows_to_markdown(rows)}")
+        return "\n\n".join(sections) if sections else "_[workbook has no sheets]_"
+    if ext == "ods":
+        _guard_zip(data, "spreadsheet")  # H-6: zip-bomb pre-scan
+        try:
+            ods_doc = _odf_load(io.BytesIO(data))
+        except Exception as exc:
+            raise ConversionError(f"spreadsheet: unreadable workbook ({exc})") from exc
+        sections = []
+        for table in ods_doc.spreadsheet.getElementsByType(_OdfTable):
+            rows = []
+            for trow in table.getElementsByType(_OdfTableRow):
+                cells = []
+                for cell in trow.getElementsByType(_OdfTableCell):
+                    paras = [
+                        "".join(
+                            n.data for n in p.childNodes if n.nodeType == n.TEXT_NODE
+                        )
+                        for p in cell.getElementsByType(_odf_text.P)
+                    ]
+                    cells.append(" ".join(paras))
+                rows.append(cells)
+            rows = [r for r in rows if any(c.strip() for c in r)]
+            name = table.getAttribute("name") or "Sheet"
+            sections.append(f"## Sheet: {name}\n\n{_rows_to_markdown(rows)}")
+        return "\n\n".join(sections) if sections else "_[workbook has no sheets]_"
     raise ConversionError(
-        f"spreadsheet: unsupported extension '.{ext}' (supported: .csv, .xlsx, .xlsm)"
+        f"spreadsheet: unsupported extension '.{ext}' "
+        "(supported: .csv, .xlsx, .xlsm, .xls, .ods)"
     )
 
 
@@ -430,3 +492,264 @@ def url_to_clean_text(url: str, timeout: int = 20) -> str:
     if not text:
         raise ConversionError("URL: no extractable text found")
     return text
+
+
+# ------------------------------------------------- Office / ebook / text formats
+# Added 2026-11-12 (full-format expansion): DOCX, PPTX, RTF, EPUB, plain text,
+# HTML files, JSON, XML — plus XLS/ODS inside parse_spreadsheet above. All
+# converters share the module's caps and ConversionError contract.
+
+
+def _require_zip(data: bytes, label: str) -> None:
+    """Fail with a clear message when a zip-package format is not a zip."""
+    try:
+        zipfile.ZipFile(io.BytesIO(data)).close()
+    except zipfile.BadZipFile as exc:
+        raise ConversionError(
+            f"{label}: unreadable document (not a valid zip package)"
+        ) from exc
+
+
+def _decode_text(data: bytes) -> str:
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("latin-1")
+
+
+def docx_to_markdown(data: bytes) -> str:
+    """Extract a DOCX document to Markdown: headings, paragraphs, tables."""
+    _check_size(data, "DOCX")
+    _require_zip(data, "DOCX")
+    _guard_zip(data, "DOCX")  # H-6: zip-bomb pre-scan
+    try:
+        doc = _DocxDocument(io.BytesIO(data))
+    except Exception as exc:
+        raise ConversionError(f"DOCX: unreadable document ({exc})") from exc
+    parts: list[str] = []
+    for child in doc.element.body.iterchildren():
+        if child.tag.endswith("}p"):
+            para = _DocxParagraph(child, doc)
+            text = para.text.strip()
+            if not text:
+                continue
+            style = para.style.name if para.style is not None else ""
+            if style == "Title":
+                parts.append(f"# {text}")
+            elif style.startswith("Heading") and style[-1:].isdigit():
+                parts.append(f"{'#' * min(int(style[-1]) + 1, 6)} {text}")
+            else:
+                parts.append(text)
+        elif child.tag.endswith("}tbl"):
+            table = _DocxTable(child, doc)
+            rows = [
+                [cell.text.replace("\n", " ").strip() for cell in row.cells]
+                for row in table.rows
+            ]
+            rows = [r for r in rows if any(r)]
+            if rows:
+                parts.append(_rows_to_markdown(rows))
+    return "\n\n".join(parts) if parts else "_[no extractable text]_"
+
+
+def pptx_to_markdown(data: bytes) -> str:
+    """Extract a PPTX deck to Markdown, one section per slide (incl. notes)."""
+    _check_size(data, "PPTX")
+    _require_zip(data, "PPTX")
+    _guard_zip(data, "PPTX")  # H-6: zip-bomb pre-scan
+    try:
+        prs = _PptxPresentation(io.BytesIO(data))
+    except Exception as exc:
+        raise ConversionError(f"PPTX: unreadable presentation ({exc})") from exc
+    sections: list[str] = []
+    for i, slide in enumerate(prs.slides, start=1):
+        lines = [f"## Slide {i}"]
+        for shape in slide.shapes:
+            if shape.has_table:
+                rows = [
+                    [cell.text.replace("\n", " ").strip() for cell in row.cells]
+                    for row in shape.table.rows
+                ]
+                rows = [r for r in rows if any(r)]
+                if rows:
+                    lines.append(_rows_to_markdown(rows))
+            elif shape.has_text_frame:
+                text = shape.text_frame.text.strip()
+                if text:
+                    lines.append(text)
+        if slide.has_notes_slide:
+            notes = slide.notes_slide.notes_text_frame.text.strip()
+            if notes:
+                lines.append(f"_Notes: {notes}_")
+        sections.append("\n\n".join(lines))
+    return "\n\n".join(sections) if sections else "_[presentation has no slides]_"
+
+
+def rtf_to_text(data: bytes) -> str:
+    """Extract plain text from an RTF document."""
+    _check_size(data, "RTF")
+    raw = _decode_text(data)
+    if not raw.lstrip().startswith("{\\rtf"):
+        raise ConversionError("RTF: missing {\\rtf header (not an RTF document)")
+    try:
+        return _rtf_extract(raw).strip()
+    except Exception as exc:
+        raise ConversionError(f"RTF: could not parse document ({exc})") from exc
+
+
+def epub_to_text(data: bytes) -> str:
+    """Extract an EPUB ebook to text, following the OPF spine order.
+
+    Stdlib only: zipfile for the container, defusedxml for container/OPF
+    metadata, and the module's HTML extractor for chapter content.
+    """
+    _check_size(data, "EPUB")
+    _require_zip(data, "EPUB")
+    _guard_zip(data, "EPUB")  # H-6: zip-bomb pre-scan
+    zf = zipfile.ZipFile(io.BytesIO(data))
+    try:
+        names = zf.namelist()
+        opf_path = None
+        if "META-INF/container.xml" in names:
+            try:
+                container = _SafeET.fromstring(zf.read("META-INF/container.xml"))
+                for el in container.iter():
+                    if el.tag.endswith("rootfile"):
+                        opf_path = el.get("full-path")
+                        break
+            except Exception:
+                opf_path = None
+        if not opf_path:
+            opf_path = next((n for n in names if n.lower().endswith(".opf")), None)
+        if not opf_path:
+            raise ConversionError("EPUB: no package document (.opf) found")
+        try:
+            opf = _SafeET.fromstring(zf.read(opf_path))
+        except Exception as exc:
+            raise ConversionError(
+                f"EPUB: unreadable package document ({exc})"
+            ) from exc
+        manifest: dict[str, str] = {}
+        spine: list[str] = []
+        for el in opf.iter():
+            if el.tag.endswith("item") and el.get("id") and el.get("href"):
+                manifest[el.get("id")] = el.get("href")
+            elif el.tag.endswith("itemref") and el.get("idref"):
+                spine.append(el.get("idref"))
+        base = posixpath.dirname(opf_path)
+        chapters: list[str] = []
+        for idref in spine:
+            href = manifest.get(idref)
+            if not href:
+                continue
+            href = urllib.parse.unquote(href)
+            path = posixpath.normpath(posixpath.join(base, href)) if base else href
+            if path not in names:
+                continue
+            extractor = _TextExtractor()
+            extractor.feed(zf.read(path).decode("utf-8", errors="replace"))
+            text = extractor.text()
+            if text:
+                chapters.append(text)
+        if not chapters:
+            raise ConversionError("EPUB: no readable content documents found")
+        return "\n\n".join(chapters)
+    finally:
+        zf.close()
+
+
+def plain_text(data: bytes) -> str:
+    """Return a plain-text / Markdown file's contents as-is."""
+    _check_size(data, "text")
+    return _decode_text(data).strip()
+
+
+def html_file_to_text(data: bytes) -> str:
+    """Extract text from an HTML file's bytes (same extractor as URL fetch)."""
+    _check_size(data, "HTML")
+    extractor = _TextExtractor()
+    extractor.feed(_decode_text(data))
+    return extractor.text()
+
+
+def json_to_text(data: bytes) -> str:
+    """Validate a JSON document and return it pretty-printed."""
+    _check_size(data, "JSON")
+    try:
+        obj = json.loads(_decode_text(data))
+    except ValueError as exc:
+        raise ConversionError(f"JSON: invalid document ({exc})") from exc
+    return json.dumps(obj, indent=2, ensure_ascii=False)
+
+
+def xml_to_text(data: bytes) -> str:
+    """Extract text content from an XML document (defusedxml parsing)."""
+    _check_size(data, "XML")
+    try:
+        root = _SafeET.fromstring(data)
+    except Exception as exc:
+        raise ConversionError(f"XML: unreadable document ({exc})") from exc
+    chunks = [t.strip() for t in root.itertext() if t and t.strip()]
+    return "\n".join(chunks)
+
+
+_IMAGE_EXTENSIONS = ("png", "jpg", "jpeg", "tiff", "tif", "bmp", "webp", "gif")
+_SPREADSHEET_EXTENSIONS = ("csv", "xlsx", "xlsm", "xls", "ods")
+SUPPORTED_DOCUMENT_EXTENSIONS = (
+    "pdf",
+    *_IMAGE_EXTENSIONS,
+    *_SPREADSHEET_EXTENSIONS,
+    "docx",
+    "pptx",
+    "rtf",
+    "epub",
+    "txt",
+    "md",
+    "html",
+    "htm",
+    "json",
+    "xml",
+)
+
+
+def convert_document(data: bytes, filename: str) -> str:
+    """Convert any supported document to Markdown/text, dispatched by extension.
+
+    Falls back to PDF content sniffing when the filename carries no usable
+    extension. Unknown types raise ConversionError naming what is supported.
+    """
+    _check_size(data, "document")
+    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+    if ext == "pdf":
+        return pdf_to_markdown(data)
+    if ext in _IMAGE_EXTENSIONS:
+        return ocr_image(data)
+    if ext in _SPREADSHEET_EXTENSIONS:
+        return parse_spreadsheet(data, filename)
+    if ext == "docx":
+        return docx_to_markdown(data)
+    if ext == "pptx":
+        return pptx_to_markdown(data)
+    if ext == "rtf":
+        return rtf_to_text(data)
+    if ext == "epub":
+        return epub_to_text(data)
+    if ext in ("txt", "md"):
+        return plain_text(data)
+    if ext in ("html", "htm"):
+        return html_file_to_text(data)
+    if ext == "json":
+        return json_to_text(data)
+    if ext == "xml":
+        return xml_to_text(data)
+    if data.startswith(b"%PDF"):
+        return pdf_to_markdown(data)
+    supported = ", ".join(SUPPORTED_DOCUMENT_EXTENSIONS)
+    if ext:
+        raise ConversionError(
+            f"document: unsupported extension '.{ext}' (supported: {supported})"
+        )
+    raise ConversionError(
+        f"document: cannot determine type from filename {filename!r} "
+        f"(supported: {supported})"
+    )

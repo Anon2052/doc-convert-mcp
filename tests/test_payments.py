@@ -152,7 +152,8 @@ def test_402_challenge_shape(monkeypatch):
     assert r.status_code == 402
     body = r.json()
     assert body["error"] == "payment_required"
-    assert body["accepts"]["scheme"] == "exact"
+    # Nov 21 v2 challenge: accepts is a LIST of v2 entries (CAIP-2 network).
+    assert body["accepts"][0]["scheme"] == "exact"
     assert "STUB" not in json.dumps(body)
     reqs = body["paymentRequirements"]
     assert reqs["asset"] == USDC_BASE_ADDRESS
@@ -303,15 +304,18 @@ def test_402_canonical_shape(monkeypatch):
     assert body["error"] == "payment_required"
     assert "x402 USDC micropayment" in body["message"]
     assert "reason" not in body
-    assert body["accepts"] == {
-        "asset": "USDC",
-        "asset_contract": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-        "network": "base",
-        "amount_usdc": "0.008",
-        "amount_atomic": "8000",
-        "pay_to": PAY_TO,
-        "scheme": "exact",
-    }
+    # Nov 21 v2 challenge: accepts is a one-entry LIST of v2 entries.
+    assert body["accepts"] == [
+        {
+            "scheme": "exact",
+            "network": "eip155:8453",
+            "amount": "8000",
+            "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+            "payTo": PAY_TO,
+            "maxTimeoutSeconds": 300,
+            "extra": {"name": "USD Coin", "version": "2"},
+        }
+    ]
     assert body["paymentRequirements"]["maxAmountRequired"] == "8000"
 
     # Malformed X-Payment: rejection carries a reason.

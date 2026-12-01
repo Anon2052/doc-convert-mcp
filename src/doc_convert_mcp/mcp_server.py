@@ -92,6 +92,27 @@ def parse_spreadsheet(file_base64: str, filename: str) -> str:
 
 
 @mcp.tool(
+    name="convert_document",
+    title="Convert Any Document to Markdown",
+    annotations=ToolAnnotations(
+        read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False
+    ),
+)
+def convert_document(file_base64: str, filename: str) -> str:
+    """Convert a document file (base64-encoded bytes) to Markdown or text.
+
+    Dispatches on the filename extension. Supported: PDF, images (OCR),
+    spreadsheets (CSV, XLSX, XLSM, XLS, ODS), DOCX, PPTX, RTF, EPUB,
+    TXT, MD, HTML, JSON, XML.
+
+    Args:
+        file_base64: The file contents, base64-encoded.
+        filename: Original filename (its extension selects the converter).
+    """
+    return converters.convert_document(_b64decode(file_base64, "document"), filename)
+
+
+@mcp.tool(
     name="url_to_clean_text",
     title="Fetch URL as Clean Text",
     annotations=ToolAnnotations(
@@ -120,3 +141,65 @@ def skill_readme() -> str:
 
 # SEP-2640 skills extension: skills/list + skills/get (+ capability declaration).
 mcp.add_extension(SkillsExtension())
+
+
+# --- Per-tool servers (2026-11-21 per-tool-URL round) ------------------------
+# Each cataloged tool is ALSO registered on its own single-tool FastMCP
+# server so rest_app can mount it at /paid/mcp/<tool>. The Bazaar indexer
+# catalogs a resource per URL; the shared aggregate /paid/mcp URL never
+# indexed, so every tool gets its own paid URL whose endpoint serves
+# exactly that one tool. Registrations reuse the SAME function objects
+# and the SAME name/title/annotations as the aggregate server above —
+# the tool objects are identical, only the server (and therefore the
+# mount URL) differs. convert_document is deliberately NOT given a
+# per-tool URL: it is the REST file-upload surface's tool and is not
+# part of the Bazaar MCP catalog set; it stays on the aggregate server.
+
+
+def _single_tool_server(tool_name: str, title: str, annotations, fn) -> FastMCP:  # noqa: ANN001, ANN202
+    srv = FastMCP(
+        f"doc-convert-mcp-{tool_name}",
+        instructions=(
+            f"Single-tool endpoint for the doc-convert-mcp {tool_name} tool. "
+            "This server exposes exactly one tool; the full tool set lives "
+            "on the aggregate doc-convert-mcp server."
+        ),
+    )
+    srv.tool(name=tool_name, title=title, annotations=annotations)(fn)
+    return srv
+
+
+TOOL_SERVERS: dict[str, FastMCP] = {
+    "pdf_to_markdown": _single_tool_server(
+        "pdf_to_markdown",
+        "Convert PDF to Markdown",
+        ToolAnnotations(
+            read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False
+        ),
+        pdf_to_markdown,
+    ),
+    "ocr_image": _single_tool_server(
+        "ocr_image",
+        "OCR Image to Text",
+        ToolAnnotations(
+            read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False
+        ),
+        ocr_image,
+    ),
+    "parse_spreadsheet": _single_tool_server(
+        "parse_spreadsheet",
+        "Parse Spreadsheet to Markdown",
+        ToolAnnotations(
+            read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False
+        ),
+        parse_spreadsheet,
+    ),
+    "url_to_clean_text": _single_tool_server(
+        "url_to_clean_text",
+        "Fetch URL as Clean Text",
+        ToolAnnotations(
+            read_only_hint=True, destructive_hint=False, idempotent_hint=False, open_world_hint=True
+        ),
+        url_to_clean_text,
+    ),
+}

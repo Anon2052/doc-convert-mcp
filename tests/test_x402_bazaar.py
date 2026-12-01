@@ -78,17 +78,20 @@ def test_manifest_content_is_truthful_when_payments_disabled(monkeypatch):
     assert payment["asset_decimals"] == 6
     assert payment["pay_to"] is None  # unset env -> null, never invented
     tools = manifest["tools"]
+    # Nov 21 live manifest lists 5 tools (adds convert_document).
     assert set(tools) == {
         "pdf_to_markdown",
         "ocr_image",
         "parse_spreadsheet",
         "url_to_clean_text",
+        "convert_document",
     }
     for tool, rest_path in (
         ("pdf_to_markdown", "/convert/pdf"),
         ("ocr_image", "/convert/ocr"),
         ("parse_spreadsheet", "/convert/spreadsheet"),
         ("url_to_clean_text", "/convert/url"),
+        ("convert_document", "/convert/file"),
     ):
         assert tools[tool]["price_usdc"] == "0.008"
         assert tools[tool]["rest_path"] == rest_path
@@ -177,11 +180,15 @@ def test_extensions_bazaar_http_and_mcp_forms_validate():
         "https://convert.ioconnex.dev/mcp", "MCP tool 'parse_spreadsheet'"
     )
     _validate_bazaar(mcp_ext)
-    assert mcp_ext["info"]["input"]["type"] == "mcp"
-    assert mcp_ext["info"]["input"]["toolName"] == "parse_spreadsheet"
-    assert mcp_ext["info"]["input"]["transport"] == "streamable-http"
-    assert mcp_ext["info"]["input"]["example"]["filename"] == "data.csv"
-    assert mcp_ext["info"]["input"]["inputSchema"]["required"] == ["file_base64", "filename"]
+    # Nov 21 live code declares MCP resources in the HTTP input form
+    # (type:"mcp" left CDP's validator no HTTP method to check and no
+    # /paid/mcp resource ever cataloged); the declared body is the
+    # JSON-RPC tools/call envelope the route actually accepts.
+    assert mcp_ext["info"]["input"]["type"] == "http"
+    assert mcp_ext["info"]["input"]["method"] == "POST"
+    assert mcp_ext["info"]["input"]["body"]["method"] == "tools/call"
+    assert mcp_ext["info"]["input"]["body"]["params"]["name"] == "parse_spreadsheet"
+    assert mcp_ext["info"]["input"]["body"]["params"]["arguments"]["filename"] == "data.csv"
 
 
 def test_challenge_carries_extensions_for_rest_route(monkeypatch):
@@ -190,10 +197,10 @@ def test_challenge_carries_extensions_for_rest_route(monkeypatch):
     resp = xc.post("/convert/url", json={"url": "https://example.com/article"})
     assert resp.status_code == 402
     body = resp.json()
-    # Legacy challenge fields unchanged.
+    # Legacy challenge fields unchanged (v2 form: accepts is a list).
     assert body["error"] == "payment_required"
-    assert body["accepts"]["pay_to"] == PAY_TO
-    assert body["accepts"]["amount_usdc"] == "0.008"
+    assert body["accepts"][0]["payTo"] == PAY_TO
+    assert body["accepts"][0]["amount"] == "8000"
     assert body["paymentRequirements"]["outputSchema"]["input"]["method"] == "POST"
     # New additive block.
     bazaar = body["extensions"]["bazaar"]
@@ -220,8 +227,9 @@ def test_challenge_carries_extensions_for_mcp_tool_call(monkeypatch):
     assert resp.status_code == 402
     bazaar = resp.json()["extensions"]["bazaar"]
     _validate_bazaar(bazaar)
-    assert bazaar["info"]["input"]["type"] == "mcp"
-    assert bazaar["info"]["input"]["toolName"] == "pdf_to_markdown"
+    # Nov 21: MCP resources are declared in the HTTP input form.
+    assert bazaar["info"]["input"]["type"] == "http"
+    assert bazaar["info"]["input"]["body"]["params"]["name"] == "pdf_to_markdown"
 
 
 def test_challenge_without_resource_has_no_extensions():
