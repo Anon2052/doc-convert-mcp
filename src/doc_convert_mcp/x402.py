@@ -86,10 +86,26 @@ CDP_FACILITATOR_URL = "https://api.cdp.coinbase.com/platform/v2/x402"
 # identifier. Plan open question 1 — confirm the exact string against CDP
 # /supported — stays open until the devnet round-trip (§4d); "solana" is
 # the plan default for v1, SOLANA_CAIP2 the v2 form.
-SOLANA_NETWORK = "solana"
-SOLANA_CAIP2 = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp"
+SOLANA_MAINNET = "solana"
+SOLANA_DEVNET = "solana-devnet"
+SOLANA_NETWORKS = (SOLANA_MAINNET, SOLANA_DEVNET)
+# Card 45 session 3 (Dec 1, 2026) resolved plan Q1 against CDP /supported:
+# v1 exact-SVM networks are "solana" (mainnet) and "solana-devnet" (devnet).
+# The knob defaults to mainnet; a devnet deployment sets
+# X402_SOLANA_NETWORK=solana-devnet AND names it in X402_NETWORKS.
+# Any other value fails the leg closed in leg_config_problems().
+SOLANA_NETWORK = (
+    os.environ.get("X402_SOLANA_NETWORK", SOLANA_MAINNET).strip().lower() or SOLANA_MAINNET
+)
 # Circle's canonical USDC SPL mint on Solana mainnet (6 decimals).
 USDC_SOLANA_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+# Circle's USDC SPL mint on Solana devnet (6 decimals).
+USDC_SOLANA_DEVNET_MINT = "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU"
+SOLANA_CAIP2 = (
+    "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1"
+    if SOLANA_NETWORK == SOLANA_DEVNET
+    else "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp"
+)
 KNOWN_NETWORKS = (NETWORK, SOLANA_NETWORK)
 
 # Paths that never require payment (health checks, docs, billing endpoints,
@@ -180,7 +196,8 @@ def solana_facilitator_url() -> str:
 
 
 def x402_asset_solana() -> str:
-    return os.environ.get("X402_ASSET_SOLANA", USDC_SOLANA_MINT).strip() or USDC_SOLANA_MINT
+    default = USDC_SOLANA_DEVNET_MINT if SOLANA_NETWORK == SOLANA_DEVNET else USDC_SOLANA_MINT
+    return os.environ.get("X402_ASSET_SOLANA", default).strip() or default
 
 
 def requested_networks() -> list[str]:
@@ -291,6 +308,11 @@ def leg_config_problems(network: str) -> list[str]:
         if problem:
             problems.append(problem)
     elif network == SOLANA_NETWORK:
+        if SOLANA_NETWORK not in SOLANA_NETWORKS:
+            problems.append(
+                f"X402_SOLANA_NETWORK={SOLANA_NETWORK!r} must be "
+                f"{SOLANA_MAINNET!r} or {SOLANA_DEVNET!r}"
+            )
         pay_to = x402_pay_to_solana()
         if not pay_to:
             problems.append("X402_PAY_TO_SOLANA is empty")
@@ -493,7 +515,7 @@ def mint_cdp_jwt(
 
 
 # --- Facilitator client -------------------------------------------------------
-def _facilitator_auth_headers(base_url: str) -> dict[str, str]:
+def _facilitator_auth_headers(base_url: str, include_supported: bool = False) -> dict[str, str]:
     """Auth headers for a facilitator base URL (CDP JWTs are scoped via the
     ``uris`` claim to the exact base being called)."""
     api_key = os.environ.get("X402_FACILITATOR_API_KEY", "").strip()
@@ -504,6 +526,10 @@ def _facilitator_auth_headers(base_url: str) -> dict[str, str]:
     if key_id and key_secret:
         stripped = base_url.split("://", 1)[-1].rstrip("/")
         uris = [f"POST {stripped}/verify", f"POST {stripped}/settle"]
+        if include_supported:
+            # CDP scopes tokens per endpoint: verify/settle tokens 401 on
+            # GET /supported (Card 45 session 3, F3).
+            uris.append(f"GET {stripped}/supported")
         return {"Authorization": "Bearer " + mint_cdp_jwt(key_id, key_secret, uris=uris)}
     return {}
 
@@ -521,7 +547,7 @@ async def resolve_solana_fee_payer() -> str | None:
     url = solana_facilitator_url().rstrip("/") + "/supported"
     try:
         async with httpx.AsyncClient(timeout=FACILITATOR_TIMEOUT_SECONDS) as client:
-            headers = _facilitator_auth_headers(solana_facilitator_url())
+            headers = _facilitator_auth_headers(solana_facilitator_url(), include_supported=True)
             resp = await client.get(url, headers=headers)
         data = resp.json()
     except Exception:
@@ -1194,6 +1220,14 @@ CHALLENGE_MESSAGE = (
     "authorization (x402 v1 'exact' scheme)."
 )
 
+CHALLENGE_MESSAGE_SOLANA = (
+    "This endpoint requires an x402 USDC micropayment on Solana. "
+    "Send an X-Payment header with a base64-encoded x402 v1 'exact' "
+    "scheme payment: a partially-signed transaction with ComputeBudget "
+    "SetComputeUnitLimit + SetComputeUnitPrice instructions followed by "
+    "a TransferChecked instruction (3-6 instructions total)."
+)
+
 CHALLENGE_MESSAGE_MULTI = (
     "This endpoint requires an x402 USDC micropayment (Base or Solana). "
     "Send an X-Payment header with a base64-encoded x402 v1 'exact' "
@@ -1287,7 +1321,12 @@ def challenge_content(
     content: dict = {
         "x402Version": 2,
         "error": error,
-        "message": message or CHALLENGE_MESSAGE,
+        "message": message
+        or (
+            CHALLENGE_MESSAGE_SOLANA
+            if requirements.get("network") == SOLANA_NETWORK
+            else CHALLENGE_MESSAGE
+        ),
         "resource": {
             "url": _https_url(requirements.get("resource", "")),
             "description": requirements.get("description", ""),
@@ -1945,9 +1984,13 @@ def warn_if_payments_misconfigured() -> None:
                     DEFAULT_FACILITATOR_URL,
                 )
             else:
-                log.warning(
-                    "X402 payments LIVE — real USDC charges on Solana. Confirm AZ LLC is formed."
-                )
+                if SOLANA_NETWORK == SOLANA_DEVNET:
+                    log.warning("X402 Solana leg LIVE on DEVNET — test USDC only, no real charges.")
+                else:
+                    log.warning(
+                        "X402 payments LIVE — real USDC charges on Solana. "
+                        "Confirm AZ LLC is formed."
+                    )
     if _env_flag("STRIPE_ENABLED") and not stripe_effective_enabled():
         log.error(
             "STRIPE_ENABLED=true but configuration is incomplete "

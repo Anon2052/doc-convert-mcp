@@ -420,3 +420,56 @@ def test_solana_leg_dropped_when_fee_payer_unresolved(monkeypatch):
     # Discovery stub (autouse) resolves nothing -> leg must drop out.
     configs = x402_mod.network_configs()
     assert set(configs) == {"base"}
+
+
+# ------------------------------------------- Card 45 F2/F3/F5 (Dec 1, 2026)
+
+
+def test_solana_devnet_knob_selects_devnet_leg_and_mint(monkeypatch):
+    monkeypatch.setattr(x402_mod, "SOLANA_NETWORK", "solana-devnet")
+    _enable_multi(monkeypatch, X402_NETWORKS="solana-devnet")
+    monkeypatch.delenv("X402_ASSET_SOLANA", raising=False)
+    assert x402_mod.valid_networks() == ["solana-devnet"]
+    assert x402_mod.x402_asset_solana() == x402_mod.USDC_SOLANA_DEVNET_MINT
+    configs = x402_mod.network_configs()
+    assert configs["solana-devnet"]["asset"] == x402_mod.USDC_SOLANA_DEVNET_MINT
+
+
+def test_solana_network_knob_invalid_value_fails_closed(monkeypatch):
+    monkeypatch.setattr(x402_mod, "SOLANA_NETWORK", "solana-testnet")
+    _enable_multi(monkeypatch, X402_NETWORKS="solana-testnet")
+    assert x402_mod.valid_networks() == []
+    problems = x402_mod.leg_config_problems("solana-testnet")
+    assert any("X402_SOLANA_NETWORK" in p for p in problems)
+
+
+def test_facilitator_headers_include_supported_uri_when_asked(monkeypatch):
+    captured = {}
+
+    def fake_mint(key_id, key_secret, now=None, uris=None):
+        captured["uris"] = uris
+        return "jwt"
+
+    monkeypatch.setattr(x402_mod, "mint_cdp_jwt", fake_mint)
+    monkeypatch.delenv("X402_FACILITATOR_API_KEY", raising=False)
+    monkeypatch.setenv("CDP_API_KEY_ID", "kid")
+    monkeypatch.setenv("CDP_API_KEY_SECRET", "secret")
+    x402_mod._facilitator_auth_headers("https://api.cdp.coinbase.com/platform/v2/x402")
+    assert not any(u.endswith("/supported") for u in captured["uris"])
+    x402_mod._facilitator_auth_headers(
+        "https://api.cdp.coinbase.com/platform/v2/x402", include_supported=True
+    )
+    assert "GET api.cdp.coinbase.com/platform/v2/x402/supported" in captured["uris"]
+
+
+def test_solana_only_challenge_uses_solana_wording(monkeypatch, tmp_path):
+    _enable_multi(monkeypatch, X402_NETWORKS="solana")
+    monkeypatch.delenv("X402_PAY_TO", raising=False)
+    monkeypatch.setenv("BILLING_DB_PATH", str(tmp_path / "sub.db"))
+    xc = TestClient(create_app())
+    resp = xc.post("/convert/pdf", files=_pdf_files())
+    assert resp.status_code == 402
+    body = resp.json()
+    assert "on Solana" in body["message"]
+    assert "TransferChecked" in body["message"]
+    assert "EIP-3009" not in body["message"]
