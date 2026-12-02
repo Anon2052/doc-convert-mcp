@@ -23,14 +23,21 @@ def _run(coro):
     return asyncio.run(coro)
 
 
-def test_all_four_tools_registered():
+def test_all_five_tools_registered():
+    # Nov 21 live server adds convert_document (any-format upload tool).
     async def go():
         async with Client(mcp) as client:
             tools = await client.list_tools()
             return {t.name for t in tools}
 
     names = _run(go())
-    assert names == {"pdf_to_markdown", "ocr_image", "parse_spreadsheet", "url_to_clean_text"}
+    assert names == {
+        "pdf_to_markdown",
+        "ocr_image",
+        "parse_spreadsheet",
+        "url_to_clean_text",
+        "convert_document",
+    }
 
 
 def test_tool_descriptions_present():
@@ -56,6 +63,7 @@ def test_tool_titles_and_annotations():
         "ocr_image": ("OCR Image to Text", False),
         "parse_spreadsheet": ("Parse Spreadsheet to Markdown", False),
         "url_to_clean_text": ("Fetch URL as Clean Text", True),
+        "convert_document": ("Convert Any Document to Markdown", False),
     }
     assert set(tools) == set(expected)
     for name, (title, open_world) in expected.items():

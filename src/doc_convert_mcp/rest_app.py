@@ -12,6 +12,7 @@ import logging
 import os
 import threading
 import time
+from contextlib import AsyncExitStack, asynccontextmanager
 
 from fastapi import FastAPI, File, Request, UploadFile
 from fastapi.responses import JSONResponse
@@ -31,10 +32,16 @@ from .billing import (
     stripe_effective_enabled,
     subscriber_key_valid,
 )
-from .converters import ConversionError, ocr_image, parse_spreadsheet, pdf_to_markdown
+from .converters import (
+    ConversionError,
+    convert_document,
+    ocr_image,
+    parse_spreadsheet,
+    pdf_to_markdown,
+)
 from .converters import url_to_clean_text as _url_to_clean_text
 from .legal_docs import PRIVACY_POLICY, REFUND_POLICY, SUPPORT_PAGE, TERMS_OF_SERVICE
-from .mcp_server import mcp
+from .mcp_server import TOOL_SERVERS, mcp
 from .x402 import (
     X402PaymentMiddleware,
     build_discovery_manifest,
@@ -274,25 +281,34 @@ class UrlRequest(BaseModel):
 
 
 class _BareMcpAsgi:
-    """Serve the MCP ASGI app on the bare /mcp path (no trailing slash).
+    """Serve the MCP ASGI app on a bare mount path (no trailing slash).
 
     Starlette's Mount only matches /mcp/*, so the router 307-redirects the
     bare /mcp to /mcp/ — and many MCP clients don't follow redirects. This
     endpoint serves the same ASGI app directly, mirroring the child scope a
-    Mount would build (path "/" with root_path extended by "/mcp").
+    Mount would build (path "/" with root_path extended by the mount path).
+    ``mount_path`` defaults to "/mcp" (the canonical surface); the
+    always-paid alias passes "/paid/mcp" (2026-11-18 alias expansion).
     """
 
-    def __init__(self, mcp_asgi):  # noqa: ANN001, ANN204
+    def __init__(self, mcp_asgi, mount_path: str = "/mcp"):  # noqa: ANN001, ANN204
         self.mcp_asgi = mcp_asgi
+        self.mount_path = mount_path
         # SlowAPI's middleware builds a route name from endpoint.__name__;
-        # plain instances don't have one, so provide it.
-        self.__name__ = "mcp_bare_path"
+        # plain instances don't have one, so provide it. Per-tool mounts
+        # (2026-11-21) get unique names derived from their mount path.
+        if mount_path == "/mcp":
+            self.__name__ = "mcp_bare_path"
+        elif mount_path == "/paid/mcp":
+            self.__name__ = "mcp_bare_path_paid"
+        else:
+            self.__name__ = "mcp_bare_path_" + mount_path.strip("/").replace("/", "_")
         self.__module__ = __name__
 
     async def __call__(self, scope, receive, send):  # noqa: ANN001, ANN202
         bare = dict(scope)
         bare["path"] = "/"
-        bare["root_path"] = scope.get("root_path", "") + "/mcp"
+        bare["root_path"] = scope.get("root_path", "") + self.mount_path
         await self.mcp_asgi(bare, receive, send)
 
 
@@ -308,11 +324,31 @@ def create_app(rate_limit: str | None = None) -> FastAPI:
     # H-5: the MCP surface gets its own per-IP rate limiter — SlowAPI's
     # default_limits cannot cover a Starlette Mount (see _McpRateLimitMiddleware).
     mcp_asgi = _McpRateLimitMiddleware(mcp_asgi, _parse_per_minute(limit), _mcp_scope_key)
+
+    # Per-tool MCP apps (2026-11-21 per-tool-URL round): one single-tool
+    # FastMCP app per tool, mounted at /paid/mcp/<tool> below. Each app has
+    # its own lifespan; all lifespans are composed into the parent app's.
+    tool_asgis: dict[str, object] = {}
+    lifespans = [mcp_lifespan]
+    for tool_name, tool_srv in TOOL_SERVERS.items():
+        tool_asgi = tool_srv.http_app(path="/", transport="streamable-http", stateless_http=True)
+        lifespans.append(tool_asgi.lifespan)  # capture BEFORE wrapping
+        tool_asgis[tool_name] = _McpRateLimitMiddleware(
+            tool_asgi, _parse_per_minute(limit), _mcp_scope_key
+        )
+
+    @asynccontextmanager
+    async def _combined_lifespan(app):  # noqa: ANN001, ANN202
+        async with AsyncExitStack() as stack:
+            for sub_lifespan in lifespans:
+                await stack.enter_async_context(sub_lifespan(app))
+            yield
+
     app = FastAPI(
         title="doc-convert-mcp",
         version=__version__,
         description="Document conversion API: PDF to Markdown, OCR, spreadsheets, URL to text.",
-        lifespan=mcp_lifespan,
+        lifespan=_combined_lifespan,
     )
 
     # x402 metering (env-gated, OFF by default) runs outermost.
@@ -374,6 +410,19 @@ def create_app(rate_limit: str | None = None) -> FastAPI:
             "claim": "glama_claim_rZE1zWvHzco25hY6XxC-qESh-btji64O",
         }
 
+    # --- mcprush ownership claim: public, always free -----------------------
+    # HTTP challenge for mcprush.com/ioconnex/doc-convert-mcp (claim filed
+    # 2026-11-30). Served verbatim as plain text, one token per line; the
+    # "/.well-known" prefix in EXEMPT_PREFIXES keeps x402 from
+    # 402-challenging it. Keep until mcprush emails the claim decision,
+    # then delete.
+    @app.get("/.well-known/mcprush.com-claim.txt", include_in_schema=False)
+    async def mcprush_claim():
+        return Response(
+            content="mcprush.com-3b58a244e63ca6ee19fea318\n",
+            media_type="text/plain; charset=utf-8",
+        )
+
     # --- Legal documents: public, always free (Stripe onboarding URLs) -------
     # No @limiter.limit on these: informational endpoints should never 429 or
     # 402. EXEMPT_PREFIXES in x402.py covers the whole /legal prefix.
@@ -421,6 +470,25 @@ def create_app(rate_limit: str | None = None) -> FastAPI:
             return Response(status_code=404, content="not found", media_type="text/plain")
         return FileResponse(video_path, media_type="video/mp4", filename="demo-walkthrough.mp4")
 
+    # --- Brand icon (directory / tracker credibility) -----------------------
+    # Public, always free (both paths are in EXEMPT_PREFIXES in x402.py):
+    # x402 trackers and browsers resolve a service's icon from its own
+    # domain; without these the services render as generic letter tiles.
+    # Files ship inside the image at /app (FAVICON_PATH overrides).
+    @app.get("/favicon.ico", include_in_schema=False)
+    async def favicon():
+        icon_path = os.environ.get("FAVICON_PATH", "/app/favicon.ico")
+        if not os.path.isfile(icon_path):
+            return Response(status_code=404, content="not found", media_type="text/plain")
+        return FileResponse(icon_path, media_type="image/x-icon", filename="favicon.ico")
+
+    @app.get("/favicon-32x32.png", include_in_schema=False)
+    async def favicon_png():
+        icon_path = os.environ.get("FAVICON_PNG_PATH", "/app/favicon-32x32.png")
+        if not os.path.isfile(icon_path):
+            return Response(status_code=404, content="not found", media_type="text/plain")
+        return FileResponse(icon_path, media_type="image/png", filename="favicon-32x32.png")
+
     # Always-paid alias (2026-10-24): same handler as /convert/pdf, but
     # the middleware never free-tiers /paid/* — unpaid callers get the 402.
     @app.post("/paid/convert/pdf")
@@ -432,18 +500,37 @@ def create_app(rate_limit: str | None = None) -> FastAPI:
         data = await _read_upload_capped(file)
         return {"markdown": pdf_to_markdown(data)}
 
+    # Always-paid alias (2026-11-18): same handler as /convert/ocr, never
+    # free-tiered — the Bazaar indexer's unpaid probe gets its 402.
+    @app.post("/paid/convert/ocr")
     @app.post("/convert/ocr")
     @limiter.limit(limit)
     async def convert_ocr(request: Request, file: UploadFile = File(...)):  # noqa: ANN001, ANN202, B008
         data = await _read_upload_capped(file)
         return {"text": ocr_image(data)}
 
+    # Always-paid alias (2026-11-18): same handler as /convert/spreadsheet.
+    @app.post("/paid/convert/spreadsheet")
     @app.post("/convert/spreadsheet")
     @limiter.limit(limit)
     async def convert_spreadsheet(request: Request, file: UploadFile = File(...)):  # noqa: ANN001, ANN202, B008
         data = await _read_upload_capped(file)
         return {"markdown": parse_spreadsheet(data, file.filename or "upload.csv")}
 
+    # Unified any-format upload (2026-11-12): dispatch by filename extension
+    # via converters.convert_document. Same capped read + rate limit as the
+    # other /convert/* routes; x402/free-tier treatment comes from the
+    # middleware's /convert/file -> convert_document price mapping.
+    # Always-paid alias (2026-11-18): same handler as /convert/file.
+    @app.post("/paid/convert/file")
+    @app.post("/convert/file")
+    @limiter.limit(limit)
+    async def convert_file(request: Request, file: UploadFile = File(...)):  # noqa: ANN001, ANN202, B008
+        data = await _read_upload_capped(file)
+        return {"markdown": convert_document(data, file.filename or "upload")}
+
+    # Always-paid alias (2026-11-18): same handler as /convert/url.
+    @app.post("/paid/convert/url")
     @app.post("/convert/url")
     @limiter.limit(limit)
     async def convert_url(request: Request, body: UrlRequest):  # noqa: ANN001, ANN202
@@ -533,6 +620,38 @@ def create_app(rate_limit: str | None = None) -> FastAPI:
     # MCP over streamable HTTP, mounted at /mcp (stateless: safe to mount).
     app.mount("/mcp", mcp_asgi)
 
+    # Per-tool paid MCP URLs (2026-11-21): one single-tool MCP app per
+    # tool at /paid/mcp/<tool>. Mounted BEFORE the aggregate /paid/mcp
+    # mount — Starlette matches mounts in registration order, and the
+    # aggregate mount's prefix would otherwise swallow the per-tool
+    # paths. The middleware prices and challenges these URLs by the path
+    # tool (see x402._per_tool_name), and the 402's resource URL is the
+    # per-tool URL itself, so the Bazaar indexer can catalog each tool
+    # as its own resource.
+    for tool_name, tool_asgi in tool_asgis.items():
+        app.mount(f"/paid/mcp/{tool_name}", tool_asgi)
+
+    # Bare per-tool paths (no trailing slash) must be registered BEFORE
+    # the aggregate /paid/mcp mount below: that mount's prefix matches
+    # /paid/mcp/<tool> and would swallow the bare path into the aggregate
+    # app (which 404s it). Exact-match Routes win by registration order.
+    for tool_name, tool_asgi in tool_asgis.items():
+        app.router.routes.append(
+            Route(
+                f"/paid/mcp/{tool_name}",
+                _BareMcpAsgi(tool_asgi, f"/paid/mcp/{tool_name}"),
+                methods=["GET", "POST", "DELETE"],
+                include_in_schema=False,
+            )
+        )
+
+    # Always-paid MCP alias (2026-11-18 alias expansion): the same MCP app
+    # under /paid/mcp. The middleware never free-tiers /paid/*, so a
+    # tools/call here is answered with the per-tool 402 challenge (with
+    # extensions.bazaar) that the Bazaar indexer requires before it will
+    # catalog a tool; discovery methods stay free, exactly as on /mcp.
+    app.mount("/paid/mcp", mcp_asgi)
+
     # Bare /mcp must not 307-redirect: serve the MCP app directly (see
     # _BareMcpAsgi). Appended after the mount; the mount's regex can't match
     # the bare path, so this route handles exactly "/mcp".
@@ -544,7 +663,15 @@ def create_app(rate_limit: str | None = None) -> FastAPI:
             include_in_schema=False,
         )
     )
-
+    # Same for the bare /paid/mcp alias path.
+    app.router.routes.append(
+        Route(
+            "/paid/mcp",
+            _BareMcpAsgi(mcp_asgi, "/paid/mcp"),
+            methods=["GET", "POST", "DELETE"],
+            include_in_schema=False,
+        )
+    )
     return app
 
 

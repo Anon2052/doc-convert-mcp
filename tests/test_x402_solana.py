@@ -146,12 +146,16 @@ def test_402_multi_network_accepts(monkeypatch, tmp_path):
     assert solana["maxAmountRequired"] == "8000"
     assert by_network["base"]["asset"] == x402_mod.USDC_BASE_ADDRESS
 
+    # Nov 21 v2 challenge: accepts entries are v2 (CAIP-2 network, amount,
+    # asset, payTo); the v1 requirements list below still carries the
+    # plain "solana" network name, mint, and feePayer.
     accepts_by_network = {entry["network"]: entry for entry in accepts}
-    sol_accepts = accepts_by_network["solana"]
-    assert sol_accepts["asset_contract"] == x402_mod.USDC_SOLANA_MINT
-    assert sol_accepts["pay_to"] == SOL_PAY_TO
-    assert sol_accepts["amount_atomic"] == "8000"
-    assert sol_accepts["amount_usdc"] == "0.008"
+    sol_accepts = accepts_by_network[x402_mod.SOLANA_CAIP2]
+    assert sol_accepts["asset"] == x402_mod.USDC_SOLANA_MINT
+    assert sol_accepts["payTo"] == SOL_PAY_TO
+    assert sol_accepts["amount"] == "8000"
+    assert sol_accepts["extra"]["feePayer"] == FEE_PAYER
+    assert accepts_by_network["eip155:8453"]["asset"] == x402_mod.USDC_BASE_ADDRESS
 
 
 def test_requirements_list_builder(monkeypatch):
@@ -172,8 +176,10 @@ def test_solana_only_challenge_collapses_to_single_shape(monkeypatch, tmp_path):
     monkeypatch.setenv("BILLING_DB_PATH", str(tmp_path / "sub.db"))
     xc = TestClient(create_app())
     body = xc.post("/convert/pdf", files=_pdf_files()).json()
-    assert isinstance(body["accepts"], dict)
-    assert body["accepts"]["network"] == "solana"
+    # Nov 21 v2 challenge: accepts is always a list; a one-leg list
+    # collapses paymentRequirements to the single v1 dict.
+    assert isinstance(body["accepts"], list) and len(body["accepts"]) == 1
+    assert body["accepts"][0]["network"] == x402_mod.SOLANA_CAIP2
     assert isinstance(body["paymentRequirements"], dict)
     assert body["paymentRequirements"]["extra"]["feePayer"] == FEE_PAYER
 
@@ -328,9 +334,10 @@ def test_solana_leg_dropped_when_misconfigured(monkeypatch, tmp_path, caplog):
         resp = xc.post("/convert/pdf", files=_pdf_files())
     assert resp.status_code == 402
     body = resp.json()
-    # Base keeps serving with the original single-network shape.
-    assert isinstance(body["accepts"], dict)
-    assert body["accepts"]["network"] == "base"
+    # Base keeps serving with the original single-network shape
+    # (v2 form: accepts is a one-entry list, CAIP-2 network).
+    assert isinstance(body["accepts"], list) and len(body["accepts"]) == 1
+    assert body["accepts"][0]["network"] == "eip155:8453"
     assert body["paymentRequirements"]["network"] == "base"
     assert any(
         "solana" in record.message and "X402_PAY_TO_SOLANA" in record.message

@@ -8,6 +8,11 @@ pypdf==6.21.4
 Pillow==13.0.0
 pytesseract==0.3.13
 openpyxl==3.1.5
+xlrd==2.0.2  # Nov 21 full-format expansion: .xls spreadsheets
+python-docx==1.2.0  # Nov 21 full-format expansion: .docx
+python-pptx==1.0.2  # Nov 21 full-format expansion: .pptx
+odfpy==1.4.1  # Nov 21 full-format expansion: .ods
+striprtf==0.0.35  # Nov 21 full-format expansion: .rtf
 httpx==0.28.1
 python-multipart==0.0.32
 stripe==15.6.1

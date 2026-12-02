@@ -153,7 +153,10 @@ def test_parse_xlsx():
 
 
 def test_parse_spreadsheet_unsupported_extension():
-    with pytest.raises(ConversionError, match="unsupported"):
+    # .xls is now a SUPPORTED format (xlrd, Nov 21 full-format expansion),
+    # so a corrupt .xls raises the unreadable-workbook error instead of
+    # the old "unsupported extension" one. Still raises ConversionError.
+    with pytest.raises(ConversionError, match="unreadable workbook"):
         parse_spreadsheet(b"data", "file.xls")
 
 

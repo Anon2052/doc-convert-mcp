@@ -61,11 +61,14 @@ log = logging.getLogger("doc_convert_mcp.x402")
 
 # --- x402 v1 "exact" scheme constants ---------------------------------------
 X402_VERSION = 1
+# CAIP-2 identifier for Base mainnet, used by x402 v2 challenges
+# (v1 uses the short name "base").
+NETWORK_CAIP2 = "eip155:8453"
 SCHEME = "exact"
 NETWORK = "base"
 #: Circle's canonical USDC contract on Base (6 decimals).
 USDC_BASE_ADDRESS = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
-#: Backwards-compat alias (pre-normalization name).
+#: Canonical name (Nov 21 normalization); USDC_BASE_ADDRESS is the alias.
 USDC_BASE_CONTRACT = USDC_BASE_ADDRESS
 USDC_DECIMALS = 6
 MAX_TIMEOUT_SECONDS = 300
@@ -79,11 +82,12 @@ DEFAULT_FACILITATOR_URL = "https://x402.org/facilitator"
 CDP_FACILITATOR_URL = "https://api.cdp.coinbase.com/platform/v2/x402"
 
 # Solana leg (opt-in via X402_NETWORKS). SOLANA_NETWORK is the x402 v1
-# plain network name (SOLANA_PORT_PLAN §2); the CAIP-2 form
-# (solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp) is a v2 identifier. Plan open
-# question 1 — confirm the exact string against CDP /supported — stays
-# open until the devnet round-trip (§4d); "solana" is the plan default.
+# plain network name (SOLANA_PORT_PLAN §2); the CAIP-2 form is a v2
+# identifier. Plan open question 1 — confirm the exact string against CDP
+# /supported — stays open until the devnet round-trip (§4d); "solana" is
+# the plan default for v1, SOLANA_CAIP2 the v2 form.
 SOLANA_NETWORK = "solana"
+SOLANA_CAIP2 = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp"
 # Circle's canonical USDC SPL mint on Solana mainnet (6 decimals).
 USDC_SOLANA_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 KNOWN_NETWORKS = (NETWORK, SOLANA_NETWORK)
@@ -96,6 +100,7 @@ EXEMPT_PREFIXES = (
     "/redoc",
     "/openapi.json",
     "/favicon.ico",
+    "/favicon-32x32.png",
     "/billing",
     "/legal",
     "/support",
@@ -125,6 +130,7 @@ TOOL_PRICES_USDC: dict[str, Decimal] = {
     "ocr_image": Decimal("0.008"),
     "parse_spreadsheet": Decimal("0.008"),
     "url_to_clean_text": Decimal("0.008"),
+    "convert_document": Decimal("0.008"),
 }
 # Always-paid route prefix (2026-10-24 paid-route batch): POSTs under this
 # prefix NEVER draw from the monthly free-credit bucket — without a valid
@@ -140,8 +146,15 @@ REST_TOOL_PRICES: dict[str, str] = {
     "/convert/ocr": "ocr_image",
     "/convert/spreadsheet": "parse_spreadsheet",
     "/convert/url": "url_to_clean_text",
-    # Always-paid alias: same tool as /convert/pdf, never free-tiered.
+    "/convert/file": "convert_document",
+    # Always-paid aliases: same tools as the /convert/* mains, never
+    # free-tiered (ocr/spreadsheet/url/file added 2026-11-18, alias
+    # expansion round).
     "/paid/convert/pdf": "pdf_to_markdown",
+    "/paid/convert/ocr": "ocr_image",
+    "/paid/convert/spreadsheet": "parse_spreadsheet",
+    "/paid/convert/url": "url_to_clean_text",
+    "/paid/convert/file": "convert_document",
 }
 
 
@@ -159,11 +172,6 @@ def x402_pay_to_solana() -> str:
 
 def facilitator_url() -> str:
     return os.environ.get("X402_FACILITATOR_URL", DEFAULT_FACILITATOR_URL).strip()
-
-
-#: Backwards-compat alias (pre-normalization name).
-def x402_facilitator_url() -> str:
-    return facilitator_url()
 
 
 def solana_facilitator_url() -> str:
@@ -196,6 +204,44 @@ def solana_fee_payer() -> str | None:
     if override:
         return override
     return _solana_fee_payer_cache
+
+
+def x402_public_host() -> str:
+    """Canonical public host for 402 resources, if configured.
+
+    Set X402_PUBLIC_HOST=convert.ioconnex.dev on the convert Render
+    service. Accepts a bare host or a full URL; only the host is kept,
+    lower-cased, with any port stripped only if it is the default
+    (no port is expected for the public host).
+    Unset/empty = today's behaviour (use request.url host verbatim).
+    """
+    raw = os.environ.get("X402_PUBLIC_HOST", "").strip()
+    if not raw:
+        return ""
+    if "://" in raw:
+        raw = urllib.parse.urlsplit(raw).netloc or raw
+    return raw.split("/")[0].strip().lower()
+
+
+def canonical_resource_url(resource: str) -> str:
+    """Rewrite a 402 resource URL to the canonical public host, if set.
+
+    Scheme and path/query are preserved exactly; only the host is
+    replaced. This is what makes a CDP catalog entry land under
+    convert.ioconnex.dev even when the proxy/origin sends the app
+    doc-convert-mcp.onrender.com as Host.
+    """
+    host = x402_public_host()
+    if not host or not resource:
+        return resource
+    parts = urllib.parse.urlsplit(resource)
+    if not parts.netloc:
+        return resource
+    return urllib.parse.urlunsplit(parts._replace(netloc=host))
+
+
+def x402_facilitator_url() -> str:
+    return facilitator_url()
 
 
 def x402_effective_enabled() -> bool:
@@ -426,8 +472,6 @@ def mint_cdp_jwt(
     Claim set verified live against the CDP facilitator 2026-10-20: CDP
     requires the ``uris`` claim scoping the token to the exact endpoints
     (``POST <host><path>/verify`` etc.) — without it the API returns 401.
-    ``now`` is injectable for tests (search-mcp convention); it defaults to
-    the current time.
     """
     key = _load_ed25519_private_key(key_secret)
     now = now if now is not None else int(time.time())
@@ -502,16 +546,53 @@ async def resolve_solana_fee_payer() -> str | None:
     return None
 
 
+def _log_extension_responses(resp: httpx.Response, operation: str) -> None:
+    """Surface the CDP facilitator's EXTENSION-RESPONSES header.
+
+    CDP reports Bazaar discovery outcomes ONLY in this header (base64 JSON;
+    the ``bazaar`` key carries status success / processing / rejected plus
+    ``rejectedReason``) — never in the JSON body. Logging it turns every
+    verify/settle into a cataloging diagnostic. Never raises: diagnostics
+    must never break a payment.
+    """
+    try:
+        raw = resp.headers.get("extension-responses")
+        if not raw:
+            return
+        try:
+            decoded = json.loads(base64.b64decode(raw))
+        except Exception:  # noqa: BLE001 — diagnostics must never break payments
+            log.warning("x402 %s: unparseable EXTENSION-RESPONSES header", operation)
+            return
+        bazaar = decoded.get("bazaar") if isinstance(decoded, dict) else None
+        if isinstance(bazaar, dict):
+            # WARNING on purpose, not INFO: production runs plain
+            # ``uvicorn <pkg>.rest_app:app`` with no log config, so app
+            # INFO never reaches the log stream (root stays at WARNING
+            # with only the last-resort handler). Discovery verdicts are
+            # the canary's evidence — they must be visible in Render logs.
+            if bazaar.get("status") == "rejected":
+                log.warning(
+                    "x402 %s: bazaar discovery REJECTED: %s",
+                    operation,
+                    bazaar.get("rejectedReason"),
+                )
+            else:
+                log.warning("x402 %s: bazaar discovery status=%s", operation, bazaar.get("status"))
+    except Exception:  # noqa: BLE001 — belt and braces: never raise into payments
+        log.warning("x402 %s: EXTENSION-RESPONSES logging failed", operation, exc_info=True)
+
+
 class FacilitatorClient:
     """Thin async client for the x402 facilitator HTTP API (v1 'exact' scheme)."""
 
     def __init__(
         self,
         base_url: str | None = None,
-        timeout: float = FACILITATOR_TIMEOUT_SECONDS,
+        timeout: float = FACILITATOR_TIMEOUT,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
-        self.base_url = (base_url or facilitator_url()).rstrip("/")
+        self.base_url = (base_url or x402_facilitator_url()).rstrip("/")
         self.timeout = timeout
         self._http_client = http_client
         self._owns_client = http_client is None
@@ -536,6 +617,7 @@ class FacilitatorClient:
         client = self._http_client or httpx.AsyncClient(timeout=self.timeout)
         try:
             resp = await client.post(base + path, json=body, headers=self._auth_headers(base))
+            _log_extension_responses(resp, path)
             resp.raise_for_status()
             data = resp.json()
             return data if isinstance(data, dict) else {}
@@ -547,9 +629,13 @@ class FacilitatorClient:
         return await self._post(
             "/verify",
             {
-                "x402Version": X402_VERSION,
+                "x402Version": payment_payload.get("x402Version", X402_VERSION),
                 "paymentPayload": payment_payload,
-                "paymentRequirements": payment_requirements,
+                "paymentRequirements": (
+                    payment_requirements
+                    if payment_payload.get("x402Version", X402_VERSION) == X402_VERSION
+                    else v2_accepts_entry(payment_requirements)
+                ),
             },
             payment_requirements,
         )
@@ -558,9 +644,13 @@ class FacilitatorClient:
         return await self._post(
             "/settle",
             {
-                "x402Version": X402_VERSION,
+                "x402Version": payment_payload.get("x402Version", X402_VERSION),
                 "paymentPayload": payment_payload,
-                "paymentRequirements": payment_requirements,
+                "paymentRequirements": (
+                    payment_requirements
+                    if payment_payload.get("x402Version", X402_VERSION) == X402_VERSION
+                    else v2_accepts_entry(payment_requirements)
+                ),
             },
             payment_requirements,
         )
@@ -584,6 +674,11 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
     ),
     "url_to_clean_text": (
         "url_to_clean_text: fetch a URL and return its main text content as clean text"
+    ),
+    "convert_document": (
+        "convert_document: convert a document of any common format "
+        "(PDF, DOCX, PPTX, spreadsheets, images, RTF, EPUB, TXT, HTML, "
+        "JSON, XML) to Markdown"
     ),
 }
 
@@ -631,6 +726,16 @@ def build_discovery_manifest() -> dict:
                     "pay_to": x402_pay_to_solana() or None,
                 }
             )
+    resources: list[dict] = [
+        {
+            "type": "http",
+            "path": rest_path,
+            "method": "POST",
+            "tool": tool,
+            "price_usdc": str(tool_price_usdc(tool)),
+        }
+        for rest_path, tool in REST_TOOL_PRICES.items()
+    ]
     return {
         "x402_status": "accepting_payments" if live else "implemented_but_disabled",
         "status_note": (
@@ -640,17 +745,19 @@ def build_discovery_manifest() -> dict:
             else "x402 payments go live after business entity setup; currently disabled."
         ),
         "service": "doc-convert-mcp",
+        "icon": "https://ioconnex.dev/ioconnex-connector-icon.png",
         "version": X402_VERSION,
         "payment": {
             "scheme": SCHEME,
             "network": NETWORK,
             "asset": "USDC",
-            "asset_address": USDC_BASE_ADDRESS,
+            "asset_address": USDC_BASE_CONTRACT,
             "asset_decimals": USDC_DECIMALS,
             "pay_to": x402_pay_to() or None,
         },
-        "networks": networks,
         "tools": tools,
+        "networks": networks,
+        "resources": resources,
         "legal": {
             "terms": "/legal/terms",
             "privacy": "/legal/privacy",
@@ -740,6 +847,23 @@ _BAZAAR_TOOLS: dict[str, dict] = {
         "output_schema": {"type": "string"},
         "output_example": "Example page text.",
     },
+    "convert_document": {
+        "description": (
+            "Convert a document file of any common format (PDF, DOCX, PPTX, "
+            "spreadsheets, images, RTF, EPUB, TXT, HTML, JSON, XML) to Markdown."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "file_base64": {"type": "string"},
+                "filename": {"type": "string"},
+            },
+            "required": ["file_base64", "filename"],
+        },
+        "example_args": {"file_base64": "UEsDBA==", "filename": "report.docx"},
+        "output_schema": {"type": "string"},
+        "output_example": "# Example document\n\nConverted markdown text.",
+    },
 }
 
 #: Per-route discovery metadata for the REST surface. The three conversion
@@ -795,6 +919,22 @@ _BAZAAR_ROUTES: dict[str, dict] = {
         },
         "output_example": {"markdown": "| col1 | col2 |\n| --- | --- |"},
     },
+    "/convert/file": {
+        "tool": "convert_document",
+        "body_type": "form-data",
+        "body_example": {"file": "report.docx"},
+        "body_schema": {
+            "type": "object",
+            "properties": {"file": {"type": "string", "format": "binary"}},
+            "required": ["file"],
+        },
+        "output_schema": {
+            "type": "object",
+            "properties": {"markdown": {"type": "string"}},
+            "required": ["markdown"],
+        },
+        "output_example": {"markdown": "# Example document\n\nConverted markdown text."},
+    },
     "/convert/url": {
         "tool": "url_to_clean_text",
         "body_type": "json",
@@ -825,6 +965,10 @@ def _bazaar_target(resource: str, description: str) -> tuple[str, dict, str] | N
     both REST and MCP calls).
     """
     path = urllib.parse.urlsplit(resource).path or resource
+    # Paid aliases carry the same tool as their main route; strip the
+    # /paid/ prefix so /paid/* 402s get the same bazaar metadata.
+    if path.startswith("/paid/"):
+        path = "/" + path[len("/paid/") :]
     route = _BAZAAR_ROUTES.get(path)
     if route is not None:
         return "rest", route, route["tool"]
@@ -897,25 +1041,53 @@ def _bazaar_extension(resource: str, description: str) -> dict | None:
         }
         output_example_schema: dict = {"type": "object"}
     else:
+        # Per-tool MCP resources are declared in the HTTP input form —
+        # the same shape as the REST routes that DO catalog. The earlier
+        # type:"mcp" declaration left CDP's validator no HTTP method to
+        # check ("bazaar.info.input.method: Skipped: input type is not
+        # http", verified against the live challenges 2026-11-21) and no
+        # /paid/mcp resource has ever cataloged despite settled payments.
+        # The declared body is the JSON-RPC tools/call envelope the route
+        # actually accepts — identical to the v1 outputSchema bodyFields.
         info_input = {
-            "type": "mcp",
-            "toolName": name,
-            "description": meta["description"],
-            "transport": "streamable-http",
-            "inputSchema": copy.deepcopy(meta["input_schema"]),
-            "example": copy.deepcopy(meta["example_args"]),
+            "type": "http",
+            "method": "POST",
+            "bodyType": meta.get("body_type", "json"),
+            "body": {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": name,
+                    "arguments": copy.deepcopy(meta["example_args"]),
+                },
+            },
         }
         input_schema_block = {
             "type": "object",
             "properties": {
-                "type": {"type": "string", "const": "mcp"},
-                "toolName": {"type": "string"},
-                "inputSchema": {"type": "object"},
-                "description": {"type": "string"},
-                "transport": {"type": "string", "enum": ["streamable-http", "sse"]},
-                "example": {"type": "object"},
+                "type": {"type": "string", "const": "http"},
+                "method": {"type": "string", "enum": ["POST", "PUT", "PATCH"]},
+                "bodyType": {"type": "string", "enum": ["json", "form-data", "text"]},
+                "body": {
+                    "type": "object",
+                    "properties": {
+                        "jsonrpc": {"type": "string", "const": "2.0"},
+                        "id": {"type": "integer"},
+                        "method": {"type": "string", "const": "tools/call"},
+                        "params": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string", "const": name},
+                                "arguments": copy.deepcopy(meta["input_schema"]),
+                            },
+                            "required": ["name", "arguments"],
+                        },
+                    },
+                    "required": ["jsonrpc", "method", "params"],
+                },
             },
-            "required": ["type", "toolName", "inputSchema"],
+            "required": ["type", "method", "bodyType", "body"],
             "additionalProperties": False,
         }
         output_example_schema = {}
@@ -1011,10 +1183,10 @@ def build_requirements_list(price: Decimal, resource: str, description: str) -> 
 # ---------------------------------------------------------------------------
 # This exact shape is shared by all IOConnex MCP servers (search-mcp,
 # doc-convert-mcp, price-tracker-mcp): the same ``error`` codes, the same
-# ``accepts`` fields, and ``reason`` on every payment rejection. ``accepts``
-# is derived from the x402 ``paymentRequirements`` so the two can never drift
-# apart. Only OUR extension fields are normalized here — the
-# ``paymentRequirements`` object itself stays x402-protocol-compliant.
+# v2 ``accepts`` entry, and ``reason`` on every payment rejection.
+# ``accepts`` is derived from the x402 v1 ``paymentRequirements`` so the
+# two can never drift apart. The v1 object is KEPT alongside for
+# CDP-proven clients; only OUR extension fields are normalized here.
 
 CHALLENGE_MESSAGE = (
     "This endpoint requires an x402 USDC micropayment on Base. "
@@ -1031,17 +1203,40 @@ CHALLENGE_MESSAGE_MULTI = (
 FACILITATOR_DOWN_MESSAGE = "Payment verification is temporarily unavailable; try again."
 
 
-def _accepts_entry(requirements: dict) -> dict:
-    amount_atomic = int(requirements["maxAmountRequired"])
+def _https_url(url: str) -> str:
+    """Canonical public URL for the v2 resource object (proxy sees http)."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme == "http":
+        parts = parts._replace(scheme="https")
+    return urllib.parse.urlunsplit(parts)
+
+
+def _network_caip2(network: str) -> str:
+    """CAIP-2 identifier for a v1 network name (v2 accepts entries)."""
+    if network == NETWORK:
+        return NETWORK_CAIP2
+    if network == SOLANA_NETWORK:
+        return SOLANA_CAIP2
+    return network
+
+
+def v2_accepts_entry(requirements: dict) -> dict:
+    """The x402 v2 accepts entry for a v1 requirements object."""
     return {
-        "asset": "USDC",
-        "asset_contract": requirements["asset"],
-        "network": requirements["network"],
-        "amount_usdc": str(Decimal(amount_atomic) / 10**USDC_DECIMALS),
-        "amount_atomic": str(amount_atomic),
-        "pay_to": requirements["payTo"],
         "scheme": requirements["scheme"],
+        "network": _network_caip2(requirements["network"]),
+        "amount": str(requirements["maxAmountRequired"]),
+        "asset": requirements["asset"],
+        "payTo": requirements["payTo"],
+        "maxTimeoutSeconds": requirements.get("maxTimeoutSeconds", MAX_TIMEOUT_SECONDS),
+        "extra": requirements.get("extra", {"name": "USD Coin", "version": "2"}),
     }
+
+
+def challenge_headers(content: dict) -> dict:
+    """x402 v2 delivery headers for a challenge body (both conventions)."""
+    encoded = base64.b64encode(json.dumps(content, separators=(",", ":")).encode()).decode()
+    return {"PAYMENT-REQUIRED": encoded, "WWW-Authenticate": "x402"}
 
 
 def challenge_content(
@@ -1061,18 +1256,24 @@ def challenge_content(
     ``requirements`` is a single requirements dict (the original shape,
     unchanged) or a list of per-network dicts. A one-entry list collapses
     to the single shape; with more than one network, ``accepts`` becomes
-    an ARRAY of per-network options and ``paymentRequirements`` the
-    matching array (plan §4b.3).
+    an ARRAY of per-network v2 entries and ``paymentRequirements`` the
+    matching array of v1 dicts (plan §4b.3, adapted to the v2 challenge).
     """
     if isinstance(requirements, list):
         if len(requirements) == 1:
             requirements = requirements[0]
         else:
             content_multi: dict = {
+                "x402Version": 2,
                 "error": error,
                 "message": message or CHALLENGE_MESSAGE_MULTI,
-                "accepts": [_accepts_entry(entry) for entry in requirements],
-                # Real x402 clients need this to build a valid payment.
+                "resource": {
+                    "url": _https_url(requirements[0].get("resource", "")),
+                    "description": requirements[0].get("description", ""),
+                    "mimeType": requirements[0].get("mimeType", "application/json"),
+                },
+                "accepts": [v2_accepts_entry(entry) for entry in requirements],
+                # v1 clients (incl. CDP's current buyer path) read this.
                 "paymentRequirements": requirements,
             }
             # Bazaar discovery metadata (additive; one block describes the
@@ -1084,10 +1285,16 @@ def challenge_content(
                 content_multi["reason"] = reason
             return content_multi
     content: dict = {
+        "x402Version": 2,
         "error": error,
         "message": message or CHALLENGE_MESSAGE,
-        "accepts": _accepts_entry(requirements),
-        # Real x402 clients need this to build a valid payment.
+        "resource": {
+            "url": _https_url(requirements.get("resource", "")),
+            "description": requirements.get("description", ""),
+            "mimeType": requirements.get("mimeType", "application/json"),
+        },
+        "accepts": [v2_accepts_entry(requirements)],
+        # v1 clients (incl. CDP's current buyer path) read this.
         "paymentRequirements": requirements,
     }
     # Bazaar discovery metadata (additive; see the bazaar block above).
@@ -1118,9 +1325,11 @@ def payment_required_response(
     if requirements is None:
         assert price is not None and resource is not None and description is not None
         requirements = build_payment_requirements(price, resource, description)
+    content = challenge_content(error, requirements, reason)
     return JSONResponse(
         status_code=402,
-        content=challenge_content(error, requirements, reason),
+        content=content,
+        headers=challenge_headers(content),
     )
 
 
@@ -1176,19 +1385,11 @@ def free_tier_exhausted_response(usage: dict, requirements: dict | list[dict]) -
             "resets_at": usage["resets_at"],
         }
     )
-    return JSONResponse(status_code=402, content=content)
+    return JSONResponse(status_code=402, content=content, headers=challenge_headers(content))
 
 
 def decode_x_payment(raw: str) -> dict | None:
-    """Base64-decode the X-Payment header into a v1 payment payload dict.
-
-    Kept None-returning (not the raising decoder search-mcp uses): the
-    middleware and the existing test suite treat a malformed header as
-    "no usable payment" and re-issue the 402 challenge, and
-    ``test_decode_x_payment_malformed`` pins the None contract. Changing
-    it to raise would break both without adding any check the challenge
-    path does not already provide.
-    """
+    """Base64-decode the X-Payment header into a v1 payment payload dict."""
     try:
         text = raw.strip()
         padded = text + "=" * (-len(text) % 4)
@@ -1200,11 +1401,11 @@ def decode_x_payment(raw: str) -> dict | None:
 
 def check_payment_sanity(payload: dict, requirements: dict) -> str | None:
     """Local checks before calling the facilitator. None = OK, else a reason."""
-    if payload.get("x402Version") != X402_VERSION:
+    if payload.get("x402Version") not in (X402_VERSION, 2):
         return "bad x402Version"
     if payload.get("scheme") != SCHEME:
         return "bad scheme"
-    if payload.get("network") != NETWORK:
+    if payload.get("network") not in (NETWORK, NETWORK_CAIP2):
         return "bad network"
     inner = payload.get("payload")
     if not isinstance(inner, dict):
@@ -1417,6 +1618,49 @@ def client_ip(request: Request) -> str:
     return peer or "unknown"
 
 
+def _is_mcp_path(path: str) -> bool:
+    """True for the MCP surface — canonical /mcp or the /paid/mcp alias.
+
+    The /paid/mcp mount (2026-11-18 alias expansion) serves the same MCP
+    app under the always-paid prefix so the Bazaar indexer — which only
+    indexes resources whose unpaid probe is answered with a 402 — can
+    catalog the tools. Pricing/discovery classification treats it exactly
+    like /mcp; only the free-tier skip (keyed on PAID_ROUTE_PREFIX)
+    differs.
+    """
+    if path.startswith(PAID_ROUTE_PREFIX):
+        path = "/" + path[len(PAID_ROUTE_PREFIX) :]
+    return path == "/mcp" or path.startswith("/mcp/")
+
+
+#: MCP tools with their own per-tool paid URL (2026-11-21). convert_document
+#: is excluded by design: it is the REST file-upload surface's tool and is
+#: not part of the Bazaar MCP catalog set (it stays on the aggregate /mcp
+#: and /paid/mcp, priced from TOOL_PRICES_USDC as before).
+PER_TOOL_MCP_TOOLS = frozenset(
+    {"pdf_to_markdown", "ocr_image", "parse_spreadsheet", "url_to_clean_text"}
+)
+
+_PER_TOOL_PATH_RE = re.compile(r"^/paid/mcp/([a-z0-9_]+)$")
+
+
+def _per_tool_name(path: str) -> str | None:
+    """Tool name for a per-tool MCP URL (``/paid/mcp/<tool>``), else None.
+
+    Per-tool URLs (2026-11-21) give every cataloged MCP tool its own paid
+    resource URL so the Bazaar indexer can catalog tools individually —
+    the shared aggregate /paid/mcp URL never indexed. The path is
+    authoritative: the single-tool mount at that URL serves exactly this
+    tool, so pricing and discovery metadata key off the path, not the
+    request body (an empty-body probe still resolves the tool and its
+    price, and the 402 challenge precedes any body validation).
+    """
+    match = _PER_TOOL_PATH_RE.match(path)
+    if match and match.group(1) in PER_TOOL_MCP_TOOLS:
+        return match.group(1)
+    return None
+
+
 class X402PaymentMiddleware(BaseHTTPMiddleware):
     """Require facilitator-verified x402 payment on paid paths when enabled."""
 
@@ -1424,8 +1668,16 @@ class X402PaymentMiddleware(BaseHTTPMiddleware):
         path = request.url.path
         if any(path == p or path.startswith(p + "/") for p in EXEMPT_PREFIXES):
             return await call_next(request)
-        if path.startswith("/mcp") and request.method == "GET":
-            # MCP discovery/info GETs stay free; tool calls are POST.
+        if (
+            _is_mcp_path(path)
+            and request.method == "GET"
+            and not path.startswith(PAID_ROUTE_PREFIX)
+        ):
+            # MCP discovery/info GETs stay free on the free surface; tool
+            # calls are POST. On the always-paid surface a GET is answered
+            # with the 402 challenge instead (2026-11-21 challenge-ordering
+            # fix: directory probes read paid listings 'offline' when a
+            # paid URL answers anything but the challenge first).
             return await call_next(request)
         if not x402_effective_enabled():
             return await call_next(request)
@@ -1456,7 +1708,7 @@ class X402PaymentMiddleware(BaseHTTPMiddleware):
         if exempt:
             return await call_next(request)
 
-        resource = str(request.url)
+        resource = canonical_resource_url(str(request.url))
         # Solana fee payer discovery is lazy (plan §3b): resolve it before
         # building the challenge so the Solana leg can be offered at all.
         if SOLANA_NETWORK in requested_networks() and not solana_fee_payer():
@@ -1476,17 +1728,34 @@ class X402PaymentMiddleware(BaseHTTPMiddleware):
                 },
             )
         requirements_by_network = {entry["network"]: entry for entry in requirements_list}
+        # v2 (CAIP-2) network names map onto the same legs.
+        if NETWORK in requirements_by_network:
+            requirements_by_network[NETWORK_CAIP2] = requirements_by_network[NETWORK]
+        if SOLANA_NETWORK in requirements_by_network:
+            requirements_by_network[SOLANA_CAIP2] = requirements_by_network[SOLANA_NETWORK]
         requirements = requirements_list[0]
+
+        if (
+            request.method != "POST"
+            and path in REST_TOOL_PRICES
+            and not request.headers.get("x-payment")
+        ):
+            # A GET (or other non-POST) to a POST-only paid path can never
+            # be served: answer the 402 challenge instead of letting the
+            # caller draw free-tier credit for a call the router will 405.
+            # With a valid X-Payment present, fall through so a paid but
+            # wrong-method call still 405s at the router, as before.
+            return payment_required_response(requirements=requirements_list)
 
         raw = request.headers.get("x-payment")
         if not raw:
             # Free tier: anonymous callers draw from the monthly per-IP
             # credit bucket before the 402 challenge (see billing.py).
-            # Denied/exhausted calls never consume credits; the deduction
-            # happens here, before serving, exactly like the subscriber cap.
-            # Always-paid aliases never draw from the free bucket: without
-            # a valid X-Payment they fall through to the 402 challenge
-            # below, so directory checkers and router dispatch see a price.
+            # Always-paid aliases skip the bucket and fall through to the
+            # 402 challenge below, so directory checkers and router
+            # dispatch see a price. Denied/exhausted calls never consume
+            # credits; the deduction happens here, before serving, exactly
+            # like the subscriber cap.
             if free_tier_enabled() and not path.startswith(PAID_ROUTE_PREFIX):
                 verdict = record_free_tier_usage(client_ip(request), credits_for_price(price))
                 if verdict["allowed"]:
@@ -1532,11 +1801,13 @@ class X402PaymentMiddleware(BaseHTTPMiddleware):
 
         replay_key = replay_key_for(payload, requirements)
         if signature_seen(replay_key):
+            content = challenge_content(
+                "duplicate_payment", requirements_list, "payment already used"
+            )
             return JSONResponse(
                 status_code=402,
-                content=challenge_content(
-                    "duplicate_payment", requirements_list, "payment already used"
-                ),
+                content=content,
+                headers=challenge_headers(content),
             )
 
         client = get_facilitator_client()
@@ -1556,9 +1827,10 @@ class X402PaymentMiddleware(BaseHTTPMiddleware):
                 verdict.get("invalidReason", "unknown") if isinstance(verdict, dict) else "unknown"
             )
             log.info("x402 facilitator rejected payment: %s", invalid_reason)
-            return JSONResponse(
-                status_code=402,
-                content=challenge_content("payment_invalid", requirements, str(invalid_reason)),
+            return payment_required_response(
+                requirements=requirements_list,
+                error="payment_invalid",
+                reason=str(invalid_reason),
             )
 
         payer = verdict.get("payer") if isinstance(verdict, dict) else None
@@ -1603,7 +1875,24 @@ class X402PaymentMiddleware(BaseHTTPMiddleware):
         default price, never a 500."""
         path = request.url.path
         method = request.method
-        if path.startswith("/mcp") and method == "POST":
+        path_tool = _per_tool_name(path)
+        if path_tool is not None:
+            # Per-tool URL: the path fixes the tool and its price, whatever
+            # the body carries (empty-body probes included). Discovery
+            # methods on POST bodies still resolve free so initialize /
+            # tools/list work pre-payment, as on /mcp.
+            if method == "POST":
+                try:
+                    message = json.loads(await request.body())
+                except (ValueError, json.JSONDecodeError):
+                    message = None
+                rpc_method = message.get("method") if isinstance(message, dict) else None
+                if rpc_method in DISCOVERY_METHODS or (
+                    isinstance(rpc_method, str) and rpc_method.startswith("notifications/")
+                ):
+                    return Decimal("0"), "", True  # discovery stays free
+            return tool_price_usdc(path_tool), f"MCP tool '{path_tool}'", False
+        if _is_mcp_path(path) and method == "POST":
             try:
                 body = await request.body()
                 message = json.loads(body)
@@ -1621,7 +1910,7 @@ class X402PaymentMiddleware(BaseHTTPMiddleware):
                     return tool_price_usdc(tool), f"MCP tool '{tool}'", False
                 return x402_price_usdc(), f"MCP tool '{tool}'", False
             return x402_price_usdc(), "MCP request", False
-        if method == "POST" and path in REST_TOOL_PRICES:
+        if path in REST_TOOL_PRICES:
             tool = REST_TOOL_PRICES[path]
             return tool_price_usdc(tool), f"REST {path} (tool '{tool}')", False
         return x402_price_usdc(), f"{method} {path}", False
@@ -1641,7 +1930,8 @@ def warn_if_payments_misconfigured() -> None:
                 log.warning(
                     "X402 payments LIVE against the DEFAULT facilitator "
                     "(https://x402.org/facilitator — Base Sepolia testnet ONLY, not mainnet). "
-                    "For Base mainnet, set X402_FACILITATOR_URL to the CDP facilitator + CDP keys."
+                    "For Base mainnet, set X402_FACILITATOR_URL to the CDP facilitator "
+                    "with CDP keys."
                 )
             else:
                 log.warning(
