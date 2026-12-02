@@ -1,6 +1,6 @@
 # doc-convert-mcp
 
-[![doc-convert-mcp MCP connector – tool definition quality and endpoint health on Glama](https://glama.ai/mcp/connectors/dev.ioconnex/doc-convert-mcp/badges/score.svg)](https://glama.ai/mcp/connectors/dev.ioconnex/doc-convert-mcp)
+[![doc-convert-mcp MCP connector – tool definition quality and endpoint health on Glama](https://glama.ai/mcp/connectors/dev.ioconnex/doc-convert-mcp/badges/score.svg)](https://glama.ai/mcp/connectors/dev.ioconnex/doc-convert-mcp) [![Doc Convert MCP on mcprush](https://mcprush.com/badge/ioconnex-doc-convert-mcp/score.svg)](https://mcprush.com/to/ioconnex-doc-convert-mcp?ref=badge)
 
 Document conversion as an MCP server (streamable HTTP) plus a thin REST API.
 Built for AI agents — and Muse in particular — that need to turn messy files
