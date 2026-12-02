@@ -71,6 +71,23 @@ CREATE TABLE IF NOT EXISTS free_tier_usage (
   credits REAL NOT NULL DEFAULT 0,
   PRIMARY KEY (ip_hash, month)
 );
+-- MPP challenge bindings: stateful binding for WWW-Authenticate: Payment
+-- challenges (draft-httpauth-payment-01 allows server-side storage as the
+-- binding mechanism). Rows are single-use and expire with the challenge.
+CREATE TABLE IF NOT EXISTS mpp_challenges (
+  id          TEXT PRIMARY KEY,
+  realm       TEXT NOT NULL,
+  method      TEXT NOT NULL,
+  intent      TEXT NOT NULL,
+  request_b64 TEXT NOT NULL,
+  expires     TEXT NOT NULL,
+  expires_at  REAL NOT NULL,
+  resource    TEXT NOT NULL,
+  amount      TEXT NOT NULL,
+  recipient   TEXT NOT NULL,
+  currency    TEXT NOT NULL,
+  chain_id    INTEGER NOT NULL
+);
 """
 
 _db_lock = threading.Lock()
@@ -508,6 +525,87 @@ def claim_x402_signature(signature: str, expires_at: float) -> bool:
         )
         conn.commit()
         return False
+    finally:
+        conn.close()
+
+
+_MPP_CHALLENGE_COLUMNS = (
+    "id",
+    "realm",
+    "method",
+    "intent",
+    "request_b64",
+    "expires",
+    "expires_at",
+    "resource",
+    "amount",
+    "recipient",
+    "currency",
+    "chain_id",
+)
+
+
+def store_mpp_challenge(record: dict) -> None:
+    """Persist an MPP challenge binding; expired rows are pruned."""
+    conn = _connect()
+    try:
+        conn.execute(
+            "DELETE FROM mpp_challenges WHERE expires_at <= ?",
+            (time.time(),),
+        )
+        conn.execute(
+            """
+            INSERT INTO mpp_challenges (
+                id, realm, method, intent, request_b64, expires, expires_at,
+                resource, amount, recipient, currency, chain_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                record["id"],
+                record["realm"],
+                record["method"],
+                record["intent"],
+                record["request_b64"],
+                record["expires"],
+                float(record["expires_at"]),
+                record["resource"],
+                str(record["amount"]),
+                record["recipient"],
+                record["currency"],
+                int(record["chain_id"]),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_mpp_challenge(challenge_id: str) -> dict | None:
+    """Return a stored MPP challenge binding, or None when absent/expired."""
+    conn = _connect()
+    try:
+        row = conn.execute(
+            f"SELECT {', '.join(_MPP_CHALLENGE_COLUMNS)} FROM mpp_challenges WHERE id = ?",
+            (challenge_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        record = dict(zip(_MPP_CHALLENGE_COLUMNS, row, strict=True))
+        if float(record["expires_at"]) <= time.time():
+            conn.execute("DELETE FROM mpp_challenges WHERE id = ?", (challenge_id,))
+            conn.commit()
+            return None
+        return record
+    finally:
+        conn.close()
+
+
+def consume_mpp_challenge(challenge_id: str) -> None:
+    """Delete an MPP challenge binding after its replay claim lands."""
+    conn = _connect()
+    try:
+        conn.execute("DELETE FROM mpp_challenges WHERE id = ?", (challenge_id,))
+        conn.commit()
     finally:
         conn.close()
 
