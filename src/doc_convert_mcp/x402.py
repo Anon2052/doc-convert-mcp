@@ -96,6 +96,14 @@ USDC_BASE_ADDRESS = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
 USDC_BASE_CONTRACT = USDC_BASE_ADDRESS
 USDC_DECIMALS = 6
 MAX_TIMEOUT_SECONDS = 300
+# PayAPI retest fix (2026-12-03): stock x402 exact clients do not set
+# validAfter=now — v2 clients use 0 and v1 clients backdate ~600s — so the
+# authorization sanity bound applies to the REMAINING lifetime
+# (validBefore - now), never the total window. The skew allowance covers
+# client clock drift + transit; the replay-claim TTL must always cover the
+# longest remaining lifetime we accept.
+CLOCK_SKEW_ALLOWANCE_SECONDS = 120
+REPLAY_CLAIM_TTL_SECONDS = MAX_TIMEOUT_SECONDS + 180
 MPP_CHALLENGE_TTL_SECONDS = MAX_TIMEOUT_SECONDS
 FACILITATOR_TIMEOUT_SECONDS = 15.0
 #: Backwards-compat alias (pre-normalization name).
@@ -1703,13 +1711,17 @@ def check_payment_sanity(payload: dict, requirements: dict) -> str | None:
         return "bad validity window"
     if not valid_after <= now < valid_before:
         return "authorization not currently valid"
-    # M-1: bound the authorization lifetime so the replay-claim TTL always
-    # covers it. Without this, a payer could submit an authorization valid
-    # for days while the seen-signature cache evicts after 300s, enabling
-    # pay-once/replay-for-free (the facilitator only rejects the spent nonce
-    # at /settle, which happens AFTER the response is served).
-    window = valid_before - valid_after
-    if window <= 0 or window > MAX_TIMEOUT_SECONDS:
+    # M-1 (revised 2026-12-03, PayAPI retest): bound the authorization's
+    # REMAINING lifetime so the replay-claim TTL always covers it. A
+    # total-window bound (validBefore - validAfter) rejects every stock
+    # client — v2 sets validAfter=0, v1 backdates ~600s — while the replay
+    # risk lives only in the remaining window: without a bound a payer
+    # could submit an authorization valid for days while the claim evicts
+    # after REPLAY_CLAIM_TTL_SECONDS, enabling pay-once/replay-for-free
+    # (the facilitator only rejects the spent nonce at /settle, which
+    # happens AFTER the response is served).
+    remaining = valid_before - now
+    if remaining > MAX_TIMEOUT_SECONDS + CLOCK_SKEW_ALLOWANCE_SECONDS:
         return "authorization validity window exceeds maximum"
     if not str(inner.get("signature", "")).startswith("0x"):
         return "missing signature"
@@ -1815,7 +1827,7 @@ _seen_signatures: dict[str, float] = {}
 _replay_lock = threading.Lock()
 
 
-def signature_seen(signature: str, ttl_seconds: int = MAX_TIMEOUT_SECONDS) -> bool:
+def signature_seen(signature: str, ttl_seconds: int = REPLAY_CLAIM_TTL_SECONDS) -> bool:
     """True if this authorization signature was already used (replay).
 
     Atomically claims new signatures: the first caller wins, concurrent
