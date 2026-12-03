@@ -80,16 +80,21 @@ def _fake_facilitator(monkeypatch):
 
 
 def test_m1_oversize_validity_window_rejected(monkeypatch):
-    """M-1: an authorization window wider than MAX_TIMEOUT_SECONDS (300s)
-    is rejected at the sanity check, before any facilitator call."""
+    """M-1 (revised 2026-12-03): an authorization whose REMAINING lifetime
+    exceeds MAX_TIMEOUT_SECONDS + skew allowance is rejected at the sanity
+    check, before any facilitator call. The bound is on remaining lifetime
+    (validBefore - now), not the total window: stock clients set
+    validAfter=0 (v2) or backdate it ~600s (v1), and the replay claim TTL
+    covers the remaining window we accept."""
     _enable_x402(monkeypatch)
     _fake_facilitator(monkeypatch)
     xc = TestClient(create_app())
     now = int(time.time())
+    # Remaining lifetime 3600s: far beyond the 300s + 120s skew bound.
     r = xc.post(
         "/convert/url",
         json={"url": "https://example.com/"},
-        headers=_x402_header(valid_after=now - 60, valid_before=now + 300),
+        headers=_x402_header(valid_after=0, valid_before=now + 3600),
     )
     assert r.status_code == 402
     assert r.json()["reason"] == "authorization validity window exceeds maximum"
