@@ -51,6 +51,13 @@ MAX_ZIP_UNCOMPRESSED_BYTES = 200 * 1024 * 1024  # 200 MB aggregate uncompressed
 MAX_ZIP_COMPRESSION_RATIO = 100  # per-entry uncompressed:compressed
 MAX_ZIP_ENTRIES = 10_000
 URL_USER_AGENT = "doc-convert-mcp/0.1.0 (+https://github.com/Anon2052/doc-convert-mcp)"
+# Ghostscript advisory (CVE-2026-125396 "Upload2Shell", Render 2026-11-25):
+# Pillow renders EPS by shelling out to the `gs` binary. The live image ships
+# no Ghostscript (verified 2026-12-04 against :20261203), but this allowlist
+# keeps the path closed even if a future base image adds it. Enforced in
+# ocr_image() after Image.open() (header parse only) and before img.load()
+# (the call that would invoke Ghostscript for EPS).
+OCR_IMAGE_FORMATS = frozenset({"PNG", "JPEG", "MPO", "TIFF", "BMP", "GIF", "WEBP", "PPM"})
 
 
 class ConversionError(Exception):
@@ -107,7 +114,21 @@ def ocr_image(data: bytes, lang: str = "eng") -> str:
     _check_size(data, "image")
     try:
         img = Image.open(io.BytesIO(data))
+    except (UnidentifiedImageError, OSError) as exc:
+        raise ConversionError(f"image: unrecognized image data ({exc})") from exc
+    # Format allowlist BEFORE load(): Image.open() only parses the header,
+    # while load() decodes pixels — and for EPS that means Pillow shells out
+    # to Ghostscript (CVE-2026-125396). Reject EPS and every other
+    # non-allowlisted format here so no decoder outside the list ever runs.
+    if img.format not in OCR_IMAGE_FORMATS:
+        raise ConversionError(
+            f"image: format {img.format!r} is not supported for OCR "
+            f"(allowed: {', '.join(sorted(OCR_IMAGE_FORMATS))})"
+        )
+    try:
         img.load()
+    except Image.DecompressionBombError as exc:
+        raise ConversionError(f"image: decompression-bomb guard tripped ({exc})") from exc
     except (UnidentifiedImageError, OSError) as exc:
         raise ConversionError(f"image: unrecognized image data ({exc})") from exc
     if img.mode not in ("L", "RGB"):

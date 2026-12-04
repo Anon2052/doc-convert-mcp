@@ -129,6 +129,45 @@ def test_ocr_image_oversize():
         ocr_image(b"\x89PNG" + b"x" * MAX_FILE_BYTES)
 
 
+# Ghostscript advisory (CVE-2026-125396): EPS must be rejected at the format
+# allowlist, before img.load() could shell out to `gs`. These tests need no
+# tesseract binary — rejection happens before OCR runs.
+
+MINIMAL_EPS = (
+    b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\nshowpage\n%%EOF\n"
+)
+
+
+def test_ocr_image_rejects_eps():
+    with pytest.raises(ConversionError, match="not supported for OCR"):
+        ocr_image(MINIMAL_EPS)
+
+
+def test_ocr_image_eps_never_invokes_ghostscript(monkeypatch):
+    from PIL import EpsImagePlugin
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("Ghostscript must never be invoked for uploaded EPS")
+
+    monkeypatch.setattr(EpsImagePlugin, "Ghostscript", _boom)
+    with pytest.raises(ConversionError, match="not supported for OCR"):
+        ocr_image(MINIMAL_EPS)
+
+
+def test_ocr_image_rejects_non_allowlisted_format():
+    buf = io.BytesIO()
+    Image.new("RGB", (10, 10), "white").save(buf, format="TGA")
+    with pytest.raises(ConversionError, match="not supported for OCR"):
+        ocr_image(buf.getvalue())
+
+
+def test_ocr_image_allowlisted_format_passes_gate(monkeypatch):
+    monkeypatch.setattr(converters, "image_to_string", lambda img, lang="eng": "gate ok")
+    buf = io.BytesIO()
+    Image.new("RGB", (10, 10), "white").save(buf, format="JPEG")
+    assert ocr_image(buf.getvalue()) == "gate ok"
+
+
 # ------------------------------------------------------------- parse_spreadsheet
 
 
