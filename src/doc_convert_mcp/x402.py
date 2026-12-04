@@ -2375,12 +2375,21 @@ def _is_mcp_path(path: str) -> bool:
     return path == "/mcp" or path.startswith("/mcp/")
 
 
-#: MCP tools with their own per-tool paid URL (2026-11-21). convert_document
-#: is excluded by design: it is the REST file-upload surface's tool and is
-#: not part of the Bazaar MCP catalog set (it stays on the aggregate /mcp
-#: and /paid/mcp, priced from TOOL_PRICES_USDC as before).
+#: MCP tools with their own per-tool paid URL (2026-11-21).
+#: convert_document joined 2026-12-04: its /paid/mcp/convert_document
+#: resource is cataloged in the Bazaar feed, but outside this set its
+#: 402 resolved bazaar metadata only for tools/call-envelope bodies —
+#: empty-body indexer probes got none and settled payments never
+#: credited the resource (attribution gap). Path-authoritative pricing
+#: and metadata now cover every cataloged convert tool.
 PER_TOOL_MCP_TOOLS = frozenset(
-    {"pdf_to_markdown", "ocr_image", "parse_spreadsheet", "url_to_clean_text"}
+    {
+        "pdf_to_markdown",
+        "ocr_image",
+        "parse_spreadsheet",
+        "url_to_clean_text",
+        "convert_document",
+    }
 )
 
 _PER_TOOL_PATH_RE = re.compile(r"^/paid/mcp/([a-z0-9_]+)$")
