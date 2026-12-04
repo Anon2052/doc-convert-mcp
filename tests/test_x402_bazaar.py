@@ -251,3 +251,78 @@ def test_free_tier_behavior_unchanged(monkeypatch):
     resp = xc.post("/convert/url", json={"url": "https://example.com/article"})
     assert resp.status_code == 200
     assert resp.json() == {"text": "clean text"}
+
+
+# --------------------------------------- per-tool paid MCP aliases (2026-12-04)
+#
+# Regression: convert_document sat outside PER_TOOL_MCP_TOOLS, so its
+# cataloged /paid/mcp/convert_document resource resolved bazaar metadata
+# only for tools/call-envelope bodies — empty-body indexer probes got
+# none and CDP discovery never credited settled payments against it
+# (attribution gap). Every cataloged tool now resolves price + bazaar
+# metadata from the path alone.
+
+_ALIAS_TOOLS = [
+    "pdf_to_markdown",
+    "ocr_image",
+    "parse_spreadsheet",
+    "url_to_clean_text",
+    "convert_document",
+]
+
+
+def _decode_payment_required(resp):
+    import base64
+    import json
+
+    raw = resp.headers["payment-required"]
+    return json.loads(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)))
+
+
+@pytest.mark.parametrize("tool", _ALIAS_TOOLS)
+def test_paid_mcp_alias_challenge_price_and_bazaar(monkeypatch, tool):
+    _enable(monkeypatch)
+    xc = TestClient(create_app())
+    # Empty body: the path alone must resolve tool, price, and metadata.
+    resp = xc.post(f"/paid/mcp/{tool}", json={})
+    assert resp.status_code == 402
+    challenge = _decode_payment_required(resp)
+    assert challenge["resource"]["url"].endswith(f"/paid/mcp/{tool}")
+    assert challenge["accepts"][0]["amount"] == "8000"
+    bazaar = challenge["extensions"]["bazaar"]
+    _validate_bazaar(bazaar)
+    # Convert declares MCP resources in the HTTP input form (Nov 21:
+    # CDP's validator skips the method check for type=mcp inputs).
+    assert bazaar["info"]["input"]["type"] == "http"
+    assert bazaar["info"]["input"]["method"] == "POST"
+    assert bazaar["info"]["input"]["body"]["params"]["name"] == tool
+    envelope = resp.json()["paymentRequirements"]["outputSchema"]["input"]["bodyFields"]
+    assert envelope["method"] == "tools/call"
+    assert envelope["params"]["name"] == tool
+
+
+@pytest.mark.parametrize("tool", _ALIAS_TOOLS)
+def test_paid_mcp_alias_get_probe_gets_challenge(monkeypatch, tool):
+    _enable(monkeypatch)
+    xc = TestClient(create_app())
+    resp = xc.get(f"/paid/mcp/{tool}")
+    assert resp.status_code == 402
+    challenge = _decode_payment_required(resp)
+    assert challenge["accepts"][0]["amount"] == "8000"
+    assert challenge["extensions"]["bazaar"]["info"]["input"]["body"]["params"]["name"] == tool
+
+
+def test_paid_mcp_unknown_tool_stays_uncatalogued(monkeypatch):
+    _enable(monkeypatch)
+    xc = TestClient(create_app())
+    resp = xc.post("/paid/mcp/not_a_tool", json={})
+    assert resp.status_code == 402
+    assert "extensions" not in _decode_payment_required(resp)
+
+
+def test_per_tool_sets_stay_in_sync():
+    from doc_convert_mcp.mcp_server import TOOL_SERVERS
+
+    assert set(x402_mod.PER_TOOL_MCP_TOOLS) == set(TOOL_SERVERS)
+    assert set(x402_mod.PER_TOOL_MCP_TOOLS) == set(x402_mod.TOOL_PRICES_USDC)
+    assert set(x402_mod.PER_TOOL_MCP_TOOLS) == set(x402_mod._BAZAAR_TOOLS)

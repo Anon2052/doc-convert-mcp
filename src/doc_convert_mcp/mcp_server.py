@@ -8,7 +8,7 @@ import binascii
 from fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
-from . import converters
+from . import SERVER_VERSION, converters
 from .converters import ConversionError
 from .skills import (
     SKILL_MD,
@@ -21,6 +21,7 @@ from .skills import (
 
 mcp = FastMCP(
     "doc-convert-mcp",
+    version=SERVER_VERSION,
     instructions=(
         "Document conversion tools. "
         "pdf_to_markdown: PDF bytes (base64) -> Markdown, one section per page. "
@@ -151,14 +152,18 @@ mcp.add_extension(SkillsExtension())
 # exactly that one tool. Registrations reuse the SAME function objects
 # and the SAME name/title/annotations as the aggregate server above —
 # the tool objects are identical, only the server (and therefore the
-# mount URL) differs. convert_document is deliberately NOT given a
-# per-tool URL: it is the REST file-upload surface's tool and is not
-# part of the Bazaar MCP catalog set; it stays on the aggregate server.
+# mount URL) differs. convert_document joined the per-tool set on
+# 2026-12-04: its /paid/mcp/convert_document resource is in fact
+# cataloged in the Bazaar feed, but without a per-tool mount its 402
+# challenge resolved bazaar metadata only for tools/call-envelope
+# bodies — empty-body indexer probes got none, so settled payments
+# never credited the resource (attribution gap).
 
 
 def _single_tool_server(tool_name: str, title: str, annotations, fn) -> FastMCP:  # noqa: ANN001, ANN202
     srv = FastMCP(
         f"doc-convert-mcp-{tool_name}",
+        version=SERVER_VERSION,
         instructions=(
             f"Single-tool endpoint for the doc-convert-mcp {tool_name} tool. "
             "This server exposes exactly one tool; the full tool set lives "
@@ -201,5 +206,13 @@ TOOL_SERVERS: dict[str, FastMCP] = {
             read_only_hint=True, destructive_hint=False, idempotent_hint=False, open_world_hint=True
         ),
         url_to_clean_text,
+    ),
+    "convert_document": _single_tool_server(
+        "convert_document",
+        "Convert Any Document to Markdown",
+        ToolAnnotations(
+            read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False
+        ),
+        convert_document,
     ),
 }

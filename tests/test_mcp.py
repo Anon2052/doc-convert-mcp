@@ -8,7 +8,8 @@ import base64
 import pytest
 from fastmcp import Client
 
-from doc_convert_mcp.mcp_server import mcp
+from doc_convert_mcp import SERVER_VERSION
+from doc_convert_mcp.mcp_server import TOOL_SERVERS, mcp
 from tests.test_converters import make_pdf_bytes  # noqa: F401
 
 
@@ -38,6 +39,23 @@ def test_all_five_tools_registered():
         "url_to_clean_text",
         "convert_document",
     }
+
+
+def test_server_info_version_matches_registry():
+    # Registry drift regression (2026-12-04): serverInfo must report the
+    # Official MCP Registry published version, pinned via SERVER_VERSION
+    # on the aggregate server and every per-tool server alike.
+    async def go(server):
+        async with Client(server) as client:
+            return client.server_info
+
+    info = _run(go(mcp))
+    assert info.name == "doc-convert-mcp"
+    assert info.version == SERVER_VERSION == "4.1.4"
+    for tool_name, server in TOOL_SERVERS.items():
+        tool_info = _run(go(server))
+        assert tool_info.name == f"doc-convert-mcp-{tool_name}"
+        assert tool_info.version == SERVER_VERSION
 
 
 def test_tool_descriptions_present():
