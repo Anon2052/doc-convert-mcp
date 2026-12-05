@@ -3,7 +3,7 @@ services:
     name: doc-convert-mcp
     runtime: image
     image:
-      url: docker.io/ioconnex/doc-convert-mcp:20261204
+      url: docker.io/ioconnex/doc-convert-mcp:20261205a
     healthCheckPath: /health
     plan: starter
     autoDeploy: true
