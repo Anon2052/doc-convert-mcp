@@ -2,5 +2,5 @@
 pytest==9.1.1
 ruff==0.16.8
 pip-audit==2.10.1
-filelock==4.2.1  # via cachecontrol (pip-audit); pinned to pip-audit fix version
+filelock==4.3.0  # via cachecontrol (pip-audit); pinned past CVE-2026-144349/144350/144351
 msgpack==1.2.3  # via cachecontrol (pip-audit); pinned to CVE-2026-114613 fix version
