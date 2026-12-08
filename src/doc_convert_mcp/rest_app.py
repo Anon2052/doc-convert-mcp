@@ -52,6 +52,68 @@ from .x402 import (
 log = logging.getLogger("doc_convert_mcp")
 
 DEFAULT_RATE_LIMIT = os.environ.get("RATE_LIMIT", "60/minute")
+
+# --- MCP transport security (MCPize B-grade fix, 2026-12-08) ---------------
+# The MCP streamable-HTTP spec requires servers to validate the Origin
+# header (DNS-rebinding defense). FastMCP only enforces Host/Origin checks
+# when host_origin_protection is enabled with allowlists; without them the
+# checks are disabled. Defaults cover every host this service is
+# legitimately reached by (canonical CF hostname, the Render hostname
+# that stale directory listings still point at, and local dev/test
+# hosts). Absent Origin always passes (server-side MCP clients send
+# none); a present Origin must match the allowlist. Both lists are
+# env-overridable (comma-separated) so a new checker/client origin can
+# be admitted without a code change.
+_DEFAULT_MCP_ALLOWED_HOSTS = (
+    "convert.ioconnex.dev",
+    "doc-convert-mcp.onrender.com",
+    "localhost:*",
+    "127.0.0.1:*",
+    "testserver",
+)
+_DEFAULT_MCP_ALLOWED_ORIGINS = (
+    "https://ioconnex.dev",
+    "https://convert.ioconnex.dev",
+    "http://localhost:*",
+    "https://localhost:*",
+    "http://127.0.0.1:*",
+    "https://127.0.0.1:*",
+)
+
+
+def _env_list(name: str, default: tuple[str, ...]) -> list[str]:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return list(default)
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+def mcp_allowed_hosts() -> list[str]:
+    return _env_list("MCP_ALLOWED_HOSTS", _DEFAULT_MCP_ALLOWED_HOSTS)
+
+
+def mcp_allowed_origins() -> list[str]:
+    return _env_list("MCP_ALLOWED_ORIGINS", _DEFAULT_MCP_ALLOWED_ORIGINS)
+
+
+def jsonrpc_error_response(
+    status_code: int, code: int, message: str, data: dict | None = None
+) -> JSONResponse:
+    """JSON-RPC 2.0 error envelope for errors raised on the /mcp surface.
+
+    Middleware errors (rate limit, payment-layer 429/503) must speak
+    JSON-RPC on /mcp or spec-strict clients and conformance checkers
+    score them as malformed. REST paths keep their REST error shapes.
+    """
+    error: dict = {"code": code, "message": message}
+    if data:
+        error["data"] = data
+    return JSONResponse(
+        status_code=status_code,
+        content={"jsonrpc": "2.0", "id": None, "error": error},
+    )
+
+
 MAX_UPLOAD_BYTES = 30 * 1024 * 1024  # 30 MB — matches the 25 MB file cap + headroom (H-4)
 
 
@@ -206,13 +268,13 @@ class _McpRateLimitMiddleware:
                 if len(self._hits) > 20000:  # memory hygiene
                     self._hits = {k: v for k, v in self._hits.items() if v}
             if over:
-                resp = JSONResponse(
-                    status_code=429,
-                    content={
-                        "error": "rate_limited",
-                        "message": "Too many requests, slow down.",
-                    },
+                resp = jsonrpc_error_response(
+                    429,
+                    -32000,
+                    "Rate limited: too many requests, slow down.",
+                    data={"reason": "rate_limited", "retry_after_seconds": 60},
                 )
+                resp.headers["Retry-After"] = "60"
                 await resp(scope, receive, send)
                 return
         await self._app(scope, receive, send)
@@ -318,7 +380,18 @@ def create_app(rate_limit: str | None = None) -> FastAPI:
     # request 500s ("Task group is not initialized"). path="/" serves the MCP
     # endpoint at the mount root, i.e. POST /mcp (the http_app default path
     # would double it to /mcp/mcp).
-    mcp_asgi = mcp.http_app(path="/", transport="streamable-http", stateless_http=True)
+    mcp_asgi = mcp.http_app(
+        path="/",
+        transport="streamable-http",
+        stateless_http=True,
+        # Stateless by design: session IDs are server-optional in the
+        # MCP spec, and per-call x402 payment is stateless. Host/Origin
+        # validation is the spec-required DNS-rebinding defense;
+        # FastMCP defaults it OFF, so enable it explicitly.
+        host_origin_protection=True,
+        allowed_hosts=mcp_allowed_hosts(),
+        allowed_origins=mcp_allowed_origins(),
+    )
     mcp_lifespan = mcp_asgi.lifespan  # capture BEFORE wrapping (wrapper has none)
     limit = rate_limit or DEFAULT_RATE_LIMIT
     # H-5: the MCP surface gets its own per-IP rate limiter — SlowAPI's
@@ -331,7 +404,14 @@ def create_app(rate_limit: str | None = None) -> FastAPI:
     tool_asgis: dict[str, object] = {}
     lifespans = [mcp_lifespan]
     for tool_name, tool_srv in TOOL_SERVERS.items():
-        tool_asgi = tool_srv.http_app(path="/", transport="streamable-http", stateless_http=True)
+        tool_asgi = tool_srv.http_app(
+            path="/",
+            transport="streamable-http",
+            stateless_http=True,
+            host_origin_protection=True,
+            allowed_hosts=mcp_allowed_hosts(),
+            allowed_origins=mcp_allowed_origins(),
+        )
         lifespans.append(tool_asgi.lifespan)  # capture BEFORE wrapping
         tool_asgis[tool_name] = _McpRateLimitMiddleware(
             tool_asgi, _parse_per_minute(limit), _mcp_scope_key
