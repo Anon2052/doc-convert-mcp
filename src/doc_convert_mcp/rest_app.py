@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import ipaddress
+import json
 import logging
 import os
 import threading
@@ -40,6 +41,7 @@ from .converters import (
     pdf_to_markdown,
 )
 from .converters import url_to_clean_text as _url_to_clean_text
+from .errors import transport_error_rewrite
 from .legal_docs import PRIVACY_POLICY, REFUND_POLICY, SUPPORT_PAGE, TERMS_OF_SERVICE
 from .mcp_server import TOOL_SERVERS, mcp
 from .x402 import (
@@ -364,12 +366,34 @@ _MCP_PLAINTEXT_ERROR_MESSAGES = {
 }
 
 
-class _McpEnvelopeMiddleware:
-    """Rewrite plain-text transport errors on the MCP surface as envelopes.
+# Caps for the transport-hint rewrite below. Request bodies are teed
+# (never held back from the app): at most this many bytes are kept as
+# context for building a hint, so a multi-MB base64 document still
+# streams through intact and simply gets the generic hint if it
+# errors. JSON responses are buffered up to the response cap; beyond
+# it the buffered prefix is flushed and the rest streams untouched.
+_MCP_REQUEST_CONTEXT_CAP = 256 * 1024
+_MCP_RESPONSE_BUFFER_CAP = 512 * 1024
 
-    Successful and JSON-RPC responses pass through untouched (streaming
-    included); only small text/plain error bodies for the statuses above
-    are buffered and replaced with a JSON-RPC 2.0 error envelope.
+
+class _McpEnvelopeMiddleware:
+    """Rewrite transport errors on the MCP surface as hinted envelopes.
+
+    Two rewrites, both preserving HTTP status and non-body headers:
+
+    1. Plain-text transport rejects (the statuses above) become
+       JSON-RPC 2.0 error envelopes, as before.
+    2. Bare or validation-dump JSON-RPC -32601/-32602 errors from the
+       MCP SDK below FastMCP's middleware (bad tools/call params
+       shapes, unknown methods, malformed envelopes) gain a Hint:
+       with an example call, built from the request context by
+       ``errors.transport_error_rewrite``. Status, JSON-RPC id, and
+       error code are preserved exactly.
+
+    Everything else passes through untouched: success responses, tool
+    isError results (already hinted), -32700 parse errors, 202
+    notifications, and any 402 / payment-required response (x402
+    challenge bytes stay byte-identical).
     """
 
     def __init__(self, app) -> None:  # noqa: ANN001, ANN204
@@ -379,12 +403,46 @@ class _McpEnvelopeMiddleware:
         if scope.get("type") != "http":
             await self._app(scope, receive, send)
             return
+        is_post = scope.get("method") == "POST"
+        # Tee the request body for POSTs: every chunk is replayed
+        # downstream unchanged as it arrives; a capped copy is kept
+        # as hint context. Past the cap the context is unknown and
+        # the generic hint applies.
+        request_chunks: list[bytes] = []
+        request_stored = 0
+        request_context_known = is_post
+
+        async def _receive():  # noqa: ANN202
+            nonlocal request_stored, request_context_known
+            message = await receive()
+            if is_post and message.get("type") == "http.request":
+                body = message.get("body", b"")
+                if request_context_known and body:
+                    if request_stored + len(body) <= _MCP_REQUEST_CONTEXT_CAP:
+                        request_chunks.append(body)
+                        request_stored += len(body)
+                    else:
+                        request_context_known = False
+                        request_chunks.clear()
+            return message
+
         start: dict = {}
         chunks: list[bytes] = []
-        buffering = False
+        buffered_bytes = 0
+        mode = ""  # "" passthrough, "plaintext" rewrite, "json" maybe-rewrite
+
+        async def _flush_buffered():  # noqa: ANN202
+            await send(start)
+            await send(
+                {
+                    "type": "http.response.body",
+                    "body": b"".join(chunks),
+                    "more_body": True,
+                }
+            )
 
         async def _send(message):  # noqa: ANN001, ANN202
-            nonlocal buffering
+            nonlocal mode, buffered_bytes
             if message["type"] == "http.response.start":
                 headers = {
                     k.decode("latin-1").lower(): v.decode("latin-1")
@@ -394,34 +452,104 @@ class _McpEnvelopeMiddleware:
                 if message["status"] in _MCP_PLAINTEXT_ERROR_CODES and not ctype.startswith(
                     "application/json"
                 ):
-                    buffering = True
+                    mode = "plaintext"
+                    start.update(message)
+                    return
+                if (
+                    is_post
+                    and message["status"] not in (202, 402)
+                    and "payment-required" not in headers
+                    and ctype.startswith("application/json")
+                    and not message.get("trailers")
+                ):
+                    mode = "json"
                     start.update(message)
                     return
                 await send(message)
                 return
-            if buffering and message["type"] == "http.response.body":
-                chunks.append(message.get("body", b""))
+            if mode and message["type"] == "http.response.body":
+                body = message.get("body", b"")
+                chunks.append(body)
+                buffered_bytes += len(body)
                 if message.get("more_body"):
+                    if mode == "json" and buffered_bytes > _MCP_RESPONSE_BUFFER_CAP:
+                        # Too large to inspect: flush and stream the
+                        # rest untouched.
+                        mode = ""
+                        await _flush_buffered()
                     return
-                status = start["status"]
-                text = b"".join(chunks).decode("utf-8", "replace").strip()
-                resp = jsonrpc_error_response(
-                    status,
-                    _MCP_PLAINTEXT_ERROR_CODES[status],
-                    text or _MCP_PLAINTEXT_ERROR_MESSAGES[status],
+                raw = b"".join(chunks)
+                if mode == "plaintext":
+                    status = start["status"]
+                    text = raw.decode("utf-8", "replace").strip()
+                    resp = jsonrpc_error_response(
+                        status,
+                        _MCP_PLAINTEXT_ERROR_CODES[status],
+                        text or _MCP_PLAINTEXT_ERROR_MESSAGES[status],
+                    )
+                    # Preserve non-body headers from the original response
+                    # (Allow on 405, etc.); JSONResponse supplies its own
+                    # content-type/content-length.
+                    for k, v in start.get("headers", []):
+                        name = k.decode("latin-1").lower()
+                        if name not in ("content-type", "content-length"):
+                            resp.headers[name] = v.decode("latin-1")
+                    await resp(scope, receive, send)
+                    return
+                # JSON mode: rewrite only the bare/dump -32601/-32602
+                # shapes; anything else is replayed byte-identical.
+                rewritten = (
+                    self._rewrite_json_error(
+                        raw, b"".join(request_chunks) if request_context_known else None
+                    )
+                    if buffered_bytes <= _MCP_RESPONSE_BUFFER_CAP
+                    else None
                 )
-                # Preserve non-body headers from the original response
-                # (Allow on 405, etc.); JSONResponse supplies its own
-                # content-type/content-length.
-                for k, v in start.get("headers", []):
-                    name = k.decode("latin-1").lower()
-                    if name not in ("content-type", "content-length"):
-                        resp.headers[name] = v.decode("latin-1")
-                await resp(scope, receive, send)
+                if rewritten is None:
+                    await send(start)
+                    await send({"type": "http.response.body", "body": raw})
+                    return
+                new_headers = [
+                    (k, v)
+                    for k, v in start.get("headers", [])
+                    if k.decode("latin-1").lower() != "content-length"
+                ]
+                new_headers.append((b"content-length", str(len(rewritten)).encode("latin-1")))
+                await send({**start, "headers": new_headers})
+                await send({"type": "http.response.body", "body": rewritten})
                 return
+            if mode:
+                # Unexpected message type mid-buffer: flush what we
+                # hold, then pass this and everything after through.
+                mode = ""
+                await _flush_buffered()
             await send(message)
 
-        await self._app(scope, receive, _send)
+        await self._app(scope, _receive, _send)
+
+    @staticmethod
+    def _rewrite_json_error(raw: bytes, request_body: bytes | None) -> bytes | None:
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        error = parsed.get("error")
+        if not isinstance(error, dict):
+            return None
+        code = error.get("code")
+        message = error.get("message")
+        if not isinstance(code, int) or not isinstance(message, str):
+            return None
+        rewrite = transport_error_rewrite(code, message, request_body)
+        if rewrite is None:
+            return None
+        new_message, data = rewrite
+        # Preserve the envelope (jsonrpc, id, any extra keys) and the
+        # error code exactly; only message and data change.
+        new_error = {**error, "message": new_message, "data": data}
+        return json.dumps({**parsed, "error": new_error}).encode("utf-8")
 
 
 class _BareMcpAsgi:

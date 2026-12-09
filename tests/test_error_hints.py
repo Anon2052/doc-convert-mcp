@@ -158,3 +158,204 @@ def test_tool_descriptions_document_errors(client):
     for tool in tools.values():
         assert "Errors:" in tool["description"]
         assert "Example:" in tool["description"]
+
+
+# --- Transport-level JSON-RPC errors (SDK shapes below FastMCP) --------------
+# Live probing (2026-12-09) found these returned bare
+# "Invalid request parameters" / "Method not found" messages or raw
+# validation dumps: they never reach the tool-error middleware above.
+# The envelope middleware now rewrites them with a Hint: + Example,
+# preserving HTTP status, JSON-RPC id, and error code.
+
+
+def _transport_error(client, payload, status: int, code: int, req_id=7) -> dict:
+    r = client.post("/mcp", json=payload, headers=HEADERS)
+    assert r.status_code == status, r.text[:300]
+    assert "pydantic.dev" not in r.text
+    body = r.json()
+    assert body["jsonrpc"] == "2.0"
+    assert body["id"] == req_id
+    error = body["error"]
+    assert error["code"] == code
+    assert "Hint:" in error["message"]
+    assert error["data"]["hint"] in error["message"]
+    assert error["data"]["example"]
+    return body
+
+
+def _tools_call(params, req_id=7) -> dict:
+    payload = {"jsonrpc": "2.0", "id": req_id, "method": "tools/call"}
+    if params is not _OMITTED:
+        payload["params"] = params
+    return payload
+
+
+class _Omitted:
+    pass
+
+
+_OMITTED = _Omitted()
+
+
+@pytest.mark.parametrize("arguments", [[], "a string", 42])
+def test_transport_args_not_object_hinted_with_tool_example(client, arguments):
+    body = _transport_error(
+        client,
+        _tools_call({"name": "pdf_to_markdown", "arguments": arguments}),
+        200,
+        -32602,
+    )
+    message = body["error"]["message"]
+    assert "'arguments' must be a JSON object" in message
+    assert "Example:" in message
+    assert "pdf_base64" in message
+    assert body["error"]["data"]["example"]["name"] == "pdf_to_markdown"
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"arguments": {}},
+        {"name": None, "arguments": {}},
+        {"name": 42, "arguments": {}},
+    ],
+)
+def test_transport_name_missing_or_invalid_lists_tools(client, params):
+    body = _transport_error(client, _tools_call(params), 200, -32602)
+    message = body["error"]["message"]
+    for name in (
+        "pdf_to_markdown",
+        "ocr_image",
+        "parse_spreadsheet",
+        "convert_document",
+        "url_to_clean_text",
+    ):
+        assert name in message
+    assert "Example:" in message
+    assert body["error"]["data"]["example"]["method"] == "tools/call"
+
+
+@pytest.mark.parametrize("params", [_OMITTED, None])
+def test_transport_params_missing_or_null_shows_params_shape(client, params):
+    body = _transport_error(client, _tools_call(params), 200, -32602)
+    message = body["error"]["message"]
+    assert '"name"' in message and '"arguments"' in message
+    assert "Example:" in message
+
+
+def test_transport_params_array_is_hinted_envelope_error(client):
+    body = _transport_error(client, _tools_call([]), 400, -32602, req_id=None)
+    message = body["error"]["message"]
+    assert message.startswith("Invalid request: the body must be a single JSON-RPC 2.0")
+    assert "Example:" in message
+
+
+def test_transport_batch_body_is_hinted_envelope_error(client):
+    body = _transport_error(
+        client,
+        [
+            {"jsonrpc": "2.0", "id": 10, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 11, "method": "foo/bar"},
+        ],
+        400,
+        -32602,
+        req_id=None,
+    )
+    message = body["error"]["message"]
+    assert message.startswith("Invalid request: the body must be a single JSON-RPC 2.0")
+    assert "Batch arrays" in message
+    assert "Example:" in message
+
+
+@pytest.mark.parametrize("raw", [b'"hello"', b"null", b"42"])
+def test_transport_non_object_body_is_hinted_envelope_error(client, raw):
+    r = client.post("/mcp", content=raw, headers={**HEADERS, "Content-Type": "application/json"})
+    assert r.status_code == 400
+    assert "pydantic.dev" not in r.text
+    body = r.json()
+    assert body["id"] is None
+    assert body["error"]["code"] == -32602
+    assert "Hint:" in body["error"]["message"]
+    assert "Example:" in body["error"]["message"]
+
+
+def test_transport_initialize_no_params_hinted(client):
+    body = _transport_error(
+        client, {"jsonrpc": "2.0", "id": 1, "method": "initialize"}, 200, -32602, req_id=1
+    )
+    message = body["error"]["message"]
+    for field in ("protocolVersion", "capabilities", "clientInfo"):
+        assert field in message
+    assert "Example:" in message
+    assert body["error"]["data"]["example"]["clientInfo"]["name"]
+
+
+def test_transport_unknown_method_hinted(client):
+    body = _transport_error(
+        client, {"jsonrpc": "2.0", "id": 9, "method": "bogus/method"}, 200, -32601, req_id=9
+    )
+    message = body["error"]["message"]
+    assert message.startswith("Method not found")
+    for method in ("initialize", "tools/list", "tools/call"):
+        assert method in message
+    assert "Example:" in message
+
+
+def test_transport_per_tool_mount_unknown_method_hinted(client):
+    r = client.post(
+        "/paid/mcp/pdf_to_markdown",
+        json={"jsonrpc": "2.0", "id": 3, "method": "bogus/method"},
+        headers=HEADERS,
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["id"] == 3
+    assert body["error"]["code"] == -32601
+    assert "Hint:" in body["error"]["message"]
+
+
+def test_transport_parse_error_untouched(client):
+    r = client.post(
+        "/mcp",
+        content=b"this is not json{{{",
+        headers={**HEADERS, "Content-Type": "application/json"},
+    )
+    assert r.status_code == 400
+    body = r.json()
+    assert body["error"]["code"] == -32700
+    assert "Hint:" not in body["error"]["message"]
+
+
+def test_transport_oversized_body_still_succeeds(client):
+    # A valid tools/call whose body exceeds the 256 KB hint-context
+    # cap (and whose response exceeds the 512 KB buffer cap) must
+    # stream through intact: the tee never holds the body back.
+    text = "hello world\n" * 50000  # 600 KB of text
+    file_b64 = base64.b64encode(text.encode()).decode()
+    payload = {
+        "jsonrpc": "2.0",
+        "id": 21,
+        "method": "tools/call",
+        "params": {
+            "name": "convert_document",
+            "arguments": {"file_base64": file_b64, "filename": "big.txt"},
+        },
+    }
+    assert len(file_b64) > 256 * 1024
+    r = client.post("/mcp", json=payload, headers=HEADERS)
+    assert r.status_code == 200
+    result = r.json()["result"]
+    assert result["isError"] is False
+    assert result["content"][0]["text"] == text.rstrip("\n")
+
+
+def test_transport_oversized_invalid_args_get_generic_hint(client):
+    # Past the context cap the request shape is unknown, so the
+    # generic params hint applies instead of a tool-specific one.
+    body = _transport_error(
+        client,
+        _tools_call({"name": "pdf_to_markdown", "arguments": "x" * 300000}),
+        200,
+        -32602,
+    )
+    assert '"params" must be a JSON object' in body["error"]["message"]
