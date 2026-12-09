@@ -158,7 +158,9 @@ def test_cap_covers_mcp_tool_calls(monkeypatch, tmp_path):
             assert r.status_code == 200, r.text[:400]
         r = _mcp_tool_call(client, headers=headers)  # 5.6 > 5 -> 429
         assert r.status_code == 429, r.text[:400]
-        assert r.json()["error"] == "subscriber_monthly_cap_exceeded"
+        # /mcp errors speak JSON-RPC (MCPize fix 2026-12-08); the REST
+        # fields ride in error.data.
+        assert r.json()["error"]["data"]["error"] == "subscriber_monthly_cap_exceeded"
 
 
 def test_month_rollover_resets_counter(monkeypatch, tmp_path):
