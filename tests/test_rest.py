@@ -97,7 +97,11 @@ def _mcp_result(response):
     import json
 
     assert response.status_code == 200, response.text
+    if "application/json" in response.headers["content-type"]:
+        return response.json()
     assert "text/event-stream" in response.headers["content-type"]
+    if "application/json" in response.headers["content-type"]:
+        return response.json()
     for line in response.text.splitlines():
         if line.startswith("data: "):
             return json.loads(line[len("data: ") :])
