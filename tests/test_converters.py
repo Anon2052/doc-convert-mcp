@@ -168,6 +168,41 @@ def test_ocr_image_allowlisted_format_passes_gate(monkeypatch):
     assert ocr_image(buf.getvalue()) == "gate ok"
 
 
+# Pixel cap (v2.7.0 checklist, 2026-12-09): dimensions are rejected from the
+# header before load() decodes anything, so a decompression bomb inside the
+# 25 MB input cap cannot allocate its way past Pillow's ~178M-pixel default.
+
+
+def test_ocr_image_rejects_oversized_dimensions(monkeypatch):
+    monkeypatch.setattr(converters, "MAX_OCR_PIXELS", 1_000)
+    buf = io.BytesIO()
+    Image.new("RGB", (100, 100), "white").save(buf, format="PNG")  # 10,000 px
+    with pytest.raises(ConversionError, match="pixel"):
+        ocr_image(buf.getvalue())
+
+
+def test_ocr_image_rejects_before_decode(monkeypatch):
+    # The cap must trip on header dimensions alone: load() is never called.
+    buf = io.BytesIO()
+    Image.new("RGB", (100, 100), "white").save(buf, format="PNG")
+    monkeypatch.setattr(converters, "MAX_OCR_PIXELS", 1_000)
+
+    def _boom(self, *args, **kwargs):
+        raise AssertionError("load() must not run for an over-cap image")
+
+    monkeypatch.setattr(Image.Image, "load", _boom)
+    with pytest.raises(ConversionError, match="pixel"):
+        ocr_image(buf.getvalue())
+
+
+def test_ocr_image_at_pixel_cap_passes_gate(monkeypatch):
+    monkeypatch.setattr(converters, "MAX_OCR_PIXELS", 10_000)
+    monkeypatch.setattr(converters, "image_to_string", lambda img, lang="eng": "gate ok")
+    buf = io.BytesIO()
+    Image.new("RGB", (100, 100), "white").save(buf, format="PNG")  # exactly 10,000 px
+    assert ocr_image(buf.getvalue()) == "gate ok"
+
+
 # ------------------------------------------------------------- parse_spreadsheet
 
 
