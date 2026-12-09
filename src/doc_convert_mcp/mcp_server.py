@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import base64
 import binascii
+from typing import Annotated
 
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
+from pydantic import Field
 
 from . import SERVER_VERSION, converters
 from .converters import ConversionError
+from .errors import ErrorHintsMiddleware, hinted
 from .skills import (
     SKILL_MD,
     SKILL_MIME,
@@ -28,9 +32,22 @@ mcp = FastMCP(
         "ocr_image: image bytes (base64) -> recognized text. "
         "parse_spreadsheet: CSV/XLSX bytes (base64) + filename -> Markdown tables. "
         "url_to_clean_text: fetch a public http(s) URL -> main text content. "
+        "Tool errors return isError results whose text names the problem "
+        "and carries a Hint: with the valid call shape and an example. "
         f"Skill: {SKILL_URI} (usage instructions for these tools; "
         "SEP-2640: enumerate via skills/list, fetch one via skills/get)."
     ),
+    middleware=[
+        ErrorHintsMiddleware(
+            (
+                "pdf_to_markdown",
+                "ocr_image",
+                "parse_spreadsheet",
+                "convert_document",
+                "url_to_clean_text",
+            )
+        )
+    ],
 )
 
 
@@ -38,7 +55,13 @@ def _b64decode(data_b64: str, label: str) -> bytes:
     try:
         return base64.b64decode(data_b64, validate=True)
     except (binascii.Error, ValueError) as exc:
-        raise ConversionError(f"{label}: invalid base64 ({exc})") from exc
+        raise ConversionError(
+            hinted(
+                f"{label}: invalid base64 ({exc})",
+                "pass standard base64 (A-Z, a-z, 0-9, +, /, = padding) of "
+                "the raw file bytes, with no data: URL prefix or line breaks",
+            )
+        ) from exc
 
 
 @mcp.tool(
@@ -48,14 +71,38 @@ def _b64decode(data_b64: str, label: str) -> bytes:
         read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False
     ),
 )
-def pdf_to_markdown(pdf_base64: str, max_pages: int = 100) -> str:
+def pdf_to_markdown(
+    pdf_base64: Annotated[
+        str,
+        Field(min_length=1, max_length=40_000_000, examples=["JVBERi0xLjQK..."]),
+    ],
+    max_pages: Annotated[
+        int,
+        Field(ge=1, le=1000, examples=[100]),
+    ] = 100,
+) -> str:
     """Convert a PDF (base64-encoded bytes) to Markdown, one section per page.
 
+    Returns one "## Page N" section per extracted page; output past
+    max_pages is truncated with a note naming the total page count.
+    Encrypted PDFs are rejected. Input limit: 25 MB decoded.
+
+    Example: {"pdf_base64": "JVBERi0xLjQK...", "max_pages": 100}
+
+    Errors: invalid base64, empty input, an oversized file, a corrupt
+    or non-PDF payload, or an encrypted PDF returns an isError result
+    naming the failure. Every error text carries a Hint: with the
+    valid call shape and the next step to try.
+
     Args:
-        pdf_base64: The PDF file contents, base64-encoded.
-        max_pages: Maximum pages to extract (default 100).
+        pdf_base64: The PDF file contents, base64-encoded (standard
+            base64 of the raw bytes, no data: URL prefix).
+        max_pages: Maximum pages to extract (integer 1-1000, default 100).
     """
-    return converters.pdf_to_markdown(_b64decode(pdf_base64, "PDF"), max_pages=max_pages)
+    try:
+        return converters.pdf_to_markdown(_b64decode(pdf_base64, "PDF"), max_pages=max_pages)
+    except ConversionError as exc:
+        raise ToolError(str(exc)) from exc
 
 
 @mcp.tool(
@@ -65,14 +112,39 @@ def pdf_to_markdown(pdf_base64: str, max_pages: int = 100) -> str:
         read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False
     ),
 )
-def ocr_image(image_base64: str, lang: str = "eng") -> str:
+def ocr_image(
+    image_base64: Annotated[
+        str,
+        Field(min_length=1, max_length=40_000_000, examples=["iVBORw0KGgo..."]),
+    ],
+    lang: Annotated[
+        str,
+        Field(min_length=3, max_length=32, examples=["eng"]),
+    ] = "eng",
+) -> str:
     """Run OCR on an image (base64-encoded bytes) and return recognized text.
 
+    Supported image formats: PNG, JPEG, TIFF, BMP, GIF, WEBP, PPM.
+    Input limit: 25 MB decoded. Returns the recognized text only
+    (empty string when no text is found).
+
+    Example: {"image_base64": "iVBORw0KGgo...", "lang": "eng"}
+
+    Errors: invalid base64, an unrecognized or unsupported image
+    format, an oversized file, or an unknown language code returns
+    an isError result naming the failure. Every error text carries a
+    Hint: with the valid call shape and the next step to try.
+
     Args:
-        image_base64: The image file contents, base64-encoded.
-        lang: Tesseract language code (default 'eng').
+        image_base64: The image file contents, base64-encoded
+            (standard base64 of the raw bytes, no data: URL prefix).
+        lang: Tesseract language code (default 'eng'; e.g. 'spa',
+            'deu', 'fra', or combinations like 'eng+spa').
     """
-    return converters.ocr_image(_b64decode(image_base64, "image"), lang=lang)
+    try:
+        return converters.ocr_image(_b64decode(image_base64, "image"), lang=lang)
+    except ConversionError as exc:
+        raise ToolError(str(exc)) from exc
 
 
 @mcp.tool(
@@ -82,14 +154,41 @@ def ocr_image(image_base64: str, lang: str = "eng") -> str:
         read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False
     ),
 )
-def parse_spreadsheet(file_base64: str, filename: str) -> str:
+def parse_spreadsheet(
+    file_base64: Annotated[
+        str,
+        Field(min_length=1, max_length=40_000_000, examples=["UEsDBBQ..."]),
+    ],
+    filename: Annotated[
+        str,
+        Field(min_length=1, max_length=255, examples=["budget.xlsx"]),
+    ],
+) -> str:
     """Parse a CSV or XLSX file (base64-encoded bytes) into Markdown tables.
 
+    Supported: .csv, .xlsx, .xlsm, .xls, .ods — the filename extension
+    selects the parser, so filename must carry the real extension.
+    Returns one Markdown table per sheet (max 5000 rows x 50 columns
+    per sheet, truncated with a note). Input limit: 25 MB decoded.
+
+    Example: {"file_base64": "UEsDBBQ...", "filename": "budget.xlsx"}
+
+    Errors: invalid base64, an unsupported extension, a workbook
+    whose format does not match the extension, or an oversized file
+    returns an isError result naming the failure. Every error text
+    carries a Hint: with the valid call shape and the next step.
+
     Args:
-        file_base64: The spreadsheet file contents, base64-encoded.
-        filename: Original filename (used to detect .csv vs .xlsx).
+        file_base64: The spreadsheet file contents, base64-encoded
+            (standard base64 of the raw bytes, no data: URL prefix).
+        filename: Original filename with extension (e.g.
+            'budget.xlsx' or 'data.csv'); the extension selects
+            the parser.
     """
-    return converters.parse_spreadsheet(_b64decode(file_base64, "spreadsheet"), filename)
+    try:
+        return converters.parse_spreadsheet(_b64decode(file_base64, "spreadsheet"), filename)
+    except ConversionError as exc:
+        raise ToolError(str(exc)) from exc
 
 
 @mcp.tool(
@@ -99,18 +198,43 @@ def parse_spreadsheet(file_base64: str, filename: str) -> str:
         read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False
     ),
 )
-def convert_document(file_base64: str, filename: str) -> str:
+def convert_document(
+    file_base64: Annotated[
+        str,
+        Field(min_length=1, max_length=40_000_000, examples=["JVBERi0xLjQK..."]),
+    ],
+    filename: Annotated[
+        str,
+        Field(min_length=1, max_length=255, examples=["report.pdf"]),
+    ],
+) -> str:
     """Convert a document file (base64-encoded bytes) to Markdown or text.
 
     Dispatches on the filename extension. Supported: PDF, images (OCR),
     spreadsheets (CSV, XLSX, XLSM, XLS, ODS), DOCX, PPTX, RTF, EPUB,
-    TXT, MD, HTML, JSON, XML.
+    TXT, MD, HTML, JSON, XML. A PDF payload is also recognized by its
+    %PDF header when the filename has no usable extension. Input
+    limit: 25 MB decoded.
+
+    Example: {"file_base64": "JVBERi0xLjQK...", "filename": "report.pdf"}
+
+    Errors: invalid base64, an unsupported or missing filename
+    extension, a file whose format does not match its extension, a
+    corrupt file, or an oversized file returns an isError result
+    naming the failure. Every error text carries a Hint: with the
+    valid call shape and the next step to try.
 
     Args:
-        file_base64: The file contents, base64-encoded.
-        filename: Original filename (its extension selects the converter).
+        file_base64: The file contents, base64-encoded (standard
+            base64 of the raw bytes, no data: URL prefix).
+        filename: Original filename with extension (e.g.
+            'report.pdf', 'notes.docx'); the extension selects
+            the converter.
     """
-    return converters.convert_document(_b64decode(file_base64, "document"), filename)
+    try:
+        return converters.convert_document(_b64decode(file_base64, "document"), filename)
+    except ConversionError as exc:
+        raise ToolError(str(exc)) from exc
 
 
 @mcp.tool(
@@ -120,13 +244,42 @@ def convert_document(file_base64: str, filename: str) -> str:
         read_only_hint=True, destructive_hint=False, idempotent_hint=False, open_world_hint=True
     ),
 )
-def url_to_clean_text(url: str) -> str:
+def url_to_clean_text(
+    url: Annotated[
+        str,
+        Field(
+            min_length=1,
+            max_length=4096,
+            examples=["https://example.com/article"],
+        ),
+    ],
+) -> str:
     """Fetch a public http(s) URL and return its main text content as plain text.
 
+    Use to read one specific page you already have the URL for.
+    Returns the page's main text with markup, scripts, and navigation
+    stripped. Only public internet hosts are fetched: private,
+    loopback, and link-local addresses are rejected, redirects are
+    followed up to 5 hops, and pages over 5 MB or without readable
+    text return an error.
+
+    Example: {"url": "https://example.com/article"}
+
+    Errors: a non-http(s) URL, a missing hostname, an unresolvable or
+    non-public host, an HTTP error status, a timeout, an unsupported
+    content type, or a page with no extractable text returns an
+    isError result naming the failure. Every error text carries a
+    Hint: with the valid call shape and the next step to try.
+
     Args:
-        url: The http(s) URL to fetch. Private/loopback hosts are rejected.
+        url: The http(s) URL to fetch (public host with a hostname,
+            e.g. https://example.com/page). Private/loopback hosts
+            are rejected.
     """
-    return converters.url_to_clean_text(url)
+    try:
+        return converters.url_to_clean_text(url)
+    except ConversionError as exc:
+        raise ToolError(str(exc)) from exc
 
 
 @mcp.resource(
@@ -167,8 +320,11 @@ def _single_tool_server(tool_name: str, title: str, annotations, fn) -> FastMCP:
         instructions=(
             f"Single-tool endpoint for the doc-convert-mcp {tool_name} tool. "
             "This server exposes exactly one tool; the full tool set lives "
-            "on the aggregate doc-convert-mcp server."
+            "on the aggregate doc-convert-mcp server. "
+            "Tool errors return isError results whose text names the "
+            "problem and carries a Hint: with the valid call shape."
         ),
+        middleware=[ErrorHintsMiddleware((tool_name,))],
     )
     srv.tool(name=tool_name, title=title, annotations=annotations)(fn)
     return srv

@@ -38,6 +38,8 @@ from pypdf.errors import PdfReadError
 from pytesseract import TesseractNotFoundError, image_to_string
 from striprtf.striprtf import rtf_to_text as _rtf_extract
 
+from .errors import hinted
+
 MAX_FILE_BYTES = 25 * 1024 * 1024  # 25 MB per input file
 MAX_PDF_PAGES = 100
 MAX_PDF_TEXT_CHARS = 10 * 1024 * 1024  # 10M chars extracted-text cap (H-6)
@@ -66,9 +68,19 @@ class ConversionError(Exception):
 
 def _check_size(data: bytes, label: str) -> None:
     if not data:
-        raise ConversionError(f"{label}: empty input")
+        raise ConversionError(
+            hinted(
+                f"{label}: empty input",
+                "pass the file contents base64-encoded; the decoded bytes must not be empty",
+            )
+        )
     if len(data) > MAX_FILE_BYTES:
-        raise ConversionError(f"{label}: {len(data)} bytes exceeds {MAX_FILE_BYTES} byte limit")
+        raise ConversionError(
+            hinted(
+                f"{label}: {len(data)} bytes exceeds {MAX_FILE_BYTES} byte limit",
+                "inputs are limited to 25 MB; split the file or convert a smaller excerpt",
+            )
+        )
 
 
 # ---------------------------------------------------------------- PDF -> Markdown
@@ -80,9 +92,20 @@ def pdf_to_markdown(data: bytes, max_pages: int = MAX_PDF_PAGES) -> str:
     try:
         reader = PdfReader(io.BytesIO(data))
     except (PdfReadError, ValueError) as exc:
-        raise ConversionError(f"PDF: unreadable or corrupt ({exc})") from exc
+        raise ConversionError(
+            hinted(
+                f"PDF: unreadable or corrupt ({exc})",
+                "pass base64 that decodes to a valid PDF file (starting "
+                "with %PDF); re-export or re-download the PDF if it is damaged",
+            )
+        ) from exc
     if reader.is_encrypted:
-        raise ConversionError("PDF: encrypted PDFs are not supported")
+        raise ConversionError(
+            hinted(
+                "PDF: encrypted PDFs are not supported",
+                "remove the PDF password/encryption first, then retry",
+            )
+        )
     pages = reader.pages[: max_pages if max_pages > 0 else MAX_PDF_PAGES]
     sections: list[str] = []
     total_text = 0
@@ -115,33 +138,60 @@ def ocr_image(data: bytes, lang: str = "eng") -> str:
     try:
         img = Image.open(io.BytesIO(data))
     except (UnidentifiedImageError, OSError) as exc:
-        raise ConversionError(f"image: unrecognized image data ({exc})") from exc
+        raise ConversionError(
+            hinted(
+                f"image: unrecognized image data ({exc})",
+                "pass base64 that decodes to a PNG, JPEG, TIFF, BMP, GIF, WEBP, or PPM image",
+            )
+        ) from exc
     # Format allowlist BEFORE load(): Image.open() only parses the header,
     # while load() decodes pixels — and for EPS that means Pillow shells out
     # to Ghostscript (CVE-2026-125396). Reject EPS and every other
     # non-allowlisted format here so no decoder outside the list ever runs.
     if img.format not in OCR_IMAGE_FORMATS:
         raise ConversionError(
-            f"image: format {img.format!r} is not supported for OCR "
-            f"(allowed: {', '.join(sorted(OCR_IMAGE_FORMATS))})"
+            hinted(
+                f"image: format {img.format!r} is not supported for OCR "
+                f"(allowed: {', '.join(sorted(OCR_IMAGE_FORMATS))})",
+                "convert the image to PNG or JPEG first, then retry",
+            )
         )
     try:
         img.load()
     except Image.DecompressionBombError as exc:
-        raise ConversionError(f"image: decompression-bomb guard tripped ({exc})") from exc
+        raise ConversionError(
+            hinted(
+                f"image: decompression-bomb guard tripped ({exc})",
+                "the image dimensions are implausibly large; downscale the image and retry",
+            )
+        ) from exc
     except (UnidentifiedImageError, OSError) as exc:
-        raise ConversionError(f"image: unrecognized image data ({exc})") from exc
+        raise ConversionError(
+            hinted(
+                f"image: unrecognized image data ({exc})",
+                "pass base64 that decodes to a PNG, JPEG, TIFF, BMP, GIF, WEBP, or PPM image",
+            )
+        ) from exc
     if img.mode not in ("L", "RGB"):
         img = img.convert("RGB")
     try:
         text = image_to_string(img, lang=lang)
     except TesseractNotFoundError as exc:
         raise ConversionError(
-            "OCR: tesseract binary not found. Install tesseract-ocr "
-            "(e.g. `apt install tesseract-ocr`) to enable OCR."
+            hinted(
+                "OCR: tesseract binary not found. Install tesseract-ocr "
+                "(e.g. `apt install tesseract-ocr`) to enable OCR.",
+                "this is a server configuration issue, not a problem with your call; retry later",
+            )
         ) from exc
     except Exception as exc:
-        raise ConversionError(f"OCR failed: {exc}") from exc
+        raise ConversionError(
+            hinted(
+                f"OCR failed: {exc}",
+                "check that lang is a valid tesseract language code (e.g. "
+                "'eng', 'spa', 'deu') and that the image is legible",
+            )
+        ) from exc
     return text.strip()
 
 
@@ -179,24 +229,43 @@ def _guard_zip(data: bytes, label: str) -> None:
     try:
         zf = zipfile.ZipFile(io.BytesIO(data))
     except zipfile.BadZipFile as exc:
-        raise ConversionError(f"{label}: unreadable workbook ({exc})") from exc
+        raise ConversionError(
+            hinted(
+                f"{label}: unreadable workbook ({exc})",
+                "pass base64 that decodes to a valid workbook whose format "
+                "matches the filename extension (.xlsx/.xlsm/.xls/.ods)",
+            )
+        ) from exc
     entries = zf.infolist()
     if len(entries) > MAX_ZIP_ENTRIES:
-        raise ConversionError(f"{label}: zip has {len(entries)} entries (max {MAX_ZIP_ENTRIES})")
+        raise ConversionError(
+            hinted(
+                f"{label}: zip has {len(entries)} entries (max {MAX_ZIP_ENTRIES})",
+                "the workbook archive is too large; split it into smaller files",
+            )
+        )
     total_uncompressed = 0
     for info in entries:
         size = info.file_size
         total_uncompressed += size
         if total_uncompressed > MAX_ZIP_UNCOMPRESSED_BYTES:
             raise ConversionError(
-                f"{label}: uncompressed zip contents exceed {MAX_ZIP_UNCOMPRESSED_BYTES} byte limit"
+                hinted(
+                    f"{label}: uncompressed zip contents exceed "
+                    f"{MAX_ZIP_UNCOMPRESSED_BYTES} byte limit",
+                    "the workbook expands beyond the safety limit; split it into smaller files",
+                )
             )
         # Per-entry compression ratio catches a single giant entry hiding
         # inside an otherwise-small archive. Skip tiny/directory entries.
         if info.compress_size >= 512 and size > info.compress_size * MAX_ZIP_COMPRESSION_RATIO:
             raise ConversionError(
-                f"{label}: zip entry {info.filename!r} has suspicious "
-                f"compression ratio ({size}/{info.compress_size})"
+                hinted(
+                    f"{label}: zip entry {info.filename!r} has suspicious "
+                    f"compression ratio ({size}/{info.compress_size})",
+                    "the workbook archive looks like a decompression bomb "
+                    "and was rejected; re-save the workbook and retry",
+                )
             )
     zf.close()
 
@@ -217,7 +286,13 @@ def parse_spreadsheet(data: bytes, filename: str) -> str:
         try:
             wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
         except Exception as exc:
-            raise ConversionError(f"spreadsheet: unreadable workbook ({exc})") from exc
+            raise ConversionError(
+                hinted(
+                    f"spreadsheet: unreadable workbook ({exc})",
+                    "pass base64 that decodes to a valid workbook whose "
+                    "format matches the filename extension",
+                )
+            ) from exc
         sections = []
         for ws in wb.worksheets:
             rows = [
@@ -231,7 +306,13 @@ def parse_spreadsheet(data: bytes, filename: str) -> str:
         try:
             book = xlrd.open_workbook(file_contents=data)
         except Exception as exc:
-            raise ConversionError(f"spreadsheet: unreadable workbook ({exc})") from exc
+            raise ConversionError(
+                hinted(
+                    f"spreadsheet: unreadable workbook ({exc})",
+                    "pass base64 that decodes to a valid workbook whose "
+                    "format matches the filename extension",
+                )
+            ) from exc
         sections = []
         for idx in range(book.nsheets):
             sheet = book.sheet_by_index(idx)
@@ -252,7 +333,13 @@ def parse_spreadsheet(data: bytes, filename: str) -> str:
         try:
             ods_doc = _odf_load(io.BytesIO(data))
         except Exception as exc:
-            raise ConversionError(f"spreadsheet: unreadable workbook ({exc})") from exc
+            raise ConversionError(
+                hinted(
+                    f"spreadsheet: unreadable workbook ({exc})",
+                    "pass base64 that decodes to a valid workbook whose "
+                    "format matches the filename extension",
+                )
+            ) from exc
         sections = []
         for table in ods_doc.spreadsheet.getElementsByType(_OdfTable):
             rows = []
@@ -270,7 +357,12 @@ def parse_spreadsheet(data: bytes, filename: str) -> str:
             sections.append(f"## Sheet: {name}\n\n{_rows_to_markdown(rows)}")
         return "\n\n".join(sections) if sections else "_[workbook has no sheets]_"
     raise ConversionError(
-        f"spreadsheet: unsupported extension '.{ext}' (supported: .csv, .xlsx, .xlsm, .xls, .ods)"
+        hinted(
+            f"spreadsheet: unsupported extension '.{ext}' "
+            "(supported: .csv, .xlsx, .xlsm, .xls, .ods)",
+            "set filename to the original filename with its real "
+            "extension, e.g. 'budget.xlsx' or 'data.csv'",
+        )
     )
 
 
@@ -356,16 +448,36 @@ def _validate_url(url: str) -> tuple[urllib.parse.ParseResult, str]:
     try:
         parts = urllib.parse.urlparse(url)
     except ValueError as exc:
-        raise ConversionError(f"URL: malformed ({exc})") from exc
+        raise ConversionError(
+            hinted(
+                f"URL: malformed ({exc})",
+                "pass a complete http(s) URL with a hostname, e.g. https://example.com/page",
+            )
+        ) from exc
     if parts.scheme not in ("http", "https"):
-        raise ConversionError("URL: only http(s) URLs are allowed")
+        raise ConversionError(
+            hinted(
+                "URL: only http(s) URLs are allowed",
+                "use an http:// or https:// URL, e.g. https://example.com/page",
+            )
+        )
     host = parts.hostname or ""
     if not host:
-        raise ConversionError("URL: missing hostname")
+        raise ConversionError(
+            hinted(
+                "URL: missing hostname",
+                "include the host in the URL, e.g. https://example.com/page",
+            )
+        )
     try:
         infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
     except socket.gaierror as exc:
-        raise ConversionError(f"URL: cannot resolve host '{host}' ({exc})") from exc
+        raise ConversionError(
+            hinted(
+                f"URL: cannot resolve host '{host}' ({exc})",
+                "check the hostname spelling; the host must resolve in public DNS",
+            )
+        ) from exc
     pinned: str | None = None
     for info in infos:
         ip = ipaddress.ip_address(info[4][0])
@@ -373,11 +485,22 @@ def _validate_url(url: str) -> tuple[urllib.parse.ParseResult, str]:
         # reserved, unspecified — AND carrier-grade NAT (100.64.0.0/10),
         # which the individual is_* flags miss on some Python builds.
         if not ip.is_global:
-            raise ConversionError(f"URL: host '{host}' resolves to a non-public IP ({ip})")
+            raise ConversionError(
+                hinted(
+                    f"URL: host '{host}' resolves to a non-public IP ({ip})",
+                    "only public internet hosts can be fetched; private, "
+                    "loopback, and link-local addresses are rejected",
+                )
+            )
         if pinned is None:
             pinned = info[4][0]
     if pinned is None:
-        raise ConversionError(f"URL: host '{host}' did not resolve to any address")
+        raise ConversionError(
+            hinted(
+                f"URL: host '{host}' did not resolve to any address",
+                "check the hostname spelling; the host must resolve in public DNS",
+            )
+        )
     return parts, pinned
 
 
@@ -429,7 +552,11 @@ def _read_capped(resp: httpx.Response, max_bytes: int, deadline: float) -> bytes
         try:
             if int(declared) > max_bytes:
                 raise ConversionError(
-                    f"URL: content-length {declared} exceeds {max_bytes} byte limit"
+                    hinted(
+                        f"URL: content-length {declared} exceeds {max_bytes} byte limit",
+                        "the page is larger than the fetch limit; try a "
+                        "smaller page or a direct content URL",
+                    )
                 )
         except ValueError:
             pass  # malformed header; the streaming cap below still applies
@@ -440,9 +567,21 @@ def _read_capped(resp: httpx.Response, max_bytes: int, deadline: float) -> bytes
     for chunk in resp.iter_bytes(chunk_size=65536):
         total += len(chunk)
         if total > max_bytes:
-            raise ConversionError(f"URL: response body exceeds {max_bytes} byte limit")
+            raise ConversionError(
+                hinted(
+                    f"URL: response body exceeds {max_bytes} byte limit",
+                    "the page is larger than the fetch limit; try a smaller "
+                    "page or a direct content URL",
+                )
+            )
         if time.monotonic() > deadline:
-            raise ConversionError("URL: fetch timed out")
+            raise ConversionError(
+                hinted(
+                    "URL: fetch timed out",
+                    "the host did not respond in time; retry, or try another "
+                    "URL for the same content",
+                )
+            )
         chunks.append(chunk)
     return b"".join(chunks)
 
@@ -468,7 +607,13 @@ def _fetch_guarded(url: str, timeout: int = 20) -> _FetchResult:
                     if resp.status_code in _REDIRECT_STATUSES:
                         location = resp.headers.get("location")
                         if not location:
-                            raise ConversionError("URL: redirect without Location header")
+                            raise ConversionError(
+                                hinted(
+                                    "URL: redirect without Location header",
+                                    "the host returned a redirect with no target; "
+                                    "try the final URL directly",
+                                )
+                            )
                         # Next hop is validated at the top of the loop.
                         current = urllib.parse.urljoin(current, location)
                         continue
@@ -485,8 +630,18 @@ def _fetch_guarded(url: str, timeout: int = 20) -> _FetchResult:
                         resp.encoding,
                     )
         except httpx.HTTPError as exc:
-            raise ConversionError(f"URL: fetch failed ({exc})") from exc
-    raise ConversionError(f"URL: too many redirects (>{MAX_REDIRECT_HOPS} hops)")
+            raise ConversionError(
+                hinted(
+                    f"URL: fetch failed ({exc})",
+                    "the request could not be completed; verify the URL is reachable and retry",
+                )
+            ) from exc
+    raise ConversionError(
+        hinted(
+            f"URL: too many redirects (>{MAX_REDIRECT_HOPS} hops)",
+            "the URL redirects too many times; pass the final destination URL",
+        )
+    )
 
 
 def url_to_clean_text(url: str, timeout: int = 20) -> str:
@@ -494,18 +649,41 @@ def url_to_clean_text(url: str, timeout: int = 20) -> str:
     result = _fetch_guarded(url, timeout)
     content_type = result.headers.get("content-type", "")
     if "html" not in content_type and "text" not in content_type:
-        raise ConversionError(f"URL: unsupported content type '{content_type}'")
+        raise ConversionError(
+            hinted(
+                f"URL: unsupported content type '{content_type}'",
+                "only HTML/text pages can be fetched; pass a web page URL, "
+                "not a binary or download URL",
+            )
+        )
     if result.status_code >= 400:
-        raise ConversionError(f"URL: HTTP {result.status_code} for {url}")
+        raise ConversionError(
+            hinted(
+                f"URL: HTTP {result.status_code} for {url}",
+                "the host returned an error status; verify the URL exists "
+                "and is publicly accessible without a login or paywall",
+            )
+        )
     try:
         html_text = result.body.decode(result.encoding or "utf-8", errors="replace")
     except (LookupError, UnicodeDecodeError) as exc:
-        raise ConversionError(f"URL: undecodable response ({exc})") from exc
+        raise ConversionError(
+            hinted(
+                f"URL: undecodable response ({exc})",
+                "the page encoding could not be decoded; try another URL for the same content",
+            )
+        ) from exc
     extractor = _TextExtractor()
     extractor.feed(html_text)
     text = extractor.text()
     if not text:
-        raise ConversionError("URL: no extractable text found")
+        raise ConversionError(
+            hinted(
+                "URL: no extractable text found",
+                "the page returned no readable text (script-only or empty "
+                "pages); try a content or article URL",
+            )
+        )
     return text
 
 
@@ -520,7 +698,13 @@ def _require_zip(data: bytes, label: str) -> None:
     try:
         zipfile.ZipFile(io.BytesIO(data)).close()
     except zipfile.BadZipFile as exc:
-        raise ConversionError(f"{label}: unreadable document (not a valid zip package)") from exc
+        raise ConversionError(
+            hinted(
+                f"{label}: unreadable document (not a valid zip package)",
+                "pass base64 that decodes to a valid Office Open XML file "
+                "(.docx/.pptx are zip packages); re-export the document if damaged",
+            )
+        ) from exc
 
 
 def _decode_text(data: bytes) -> str:
@@ -538,7 +722,13 @@ def docx_to_markdown(data: bytes) -> str:
     try:
         doc = _DocxDocument(io.BytesIO(data))
     except Exception as exc:
-        raise ConversionError(f"DOCX: unreadable document ({exc})") from exc
+        raise ConversionError(
+            hinted(
+                f"DOCX: unreadable document ({exc})",
+                "pass base64 that decodes to a valid .docx file; legacy "
+                ".doc files are not supported — save as .docx first",
+            )
+        ) from exc
     parts: list[str] = []
     for child in doc.element.body.iterchildren():
         if child.tag.endswith("}p"):
@@ -572,7 +762,13 @@ def pptx_to_markdown(data: bytes) -> str:
     try:
         prs = _PptxPresentation(io.BytesIO(data))
     except Exception as exc:
-        raise ConversionError(f"PPTX: unreadable presentation ({exc})") from exc
+        raise ConversionError(
+            hinted(
+                f"PPTX: unreadable presentation ({exc})",
+                "pass base64 that decodes to a valid .pptx file; legacy "
+                ".ppt files are not supported — save as .pptx first",
+            )
+        ) from exc
     sections: list[str] = []
     for i, slide in enumerate(prs.slides, start=1):
         lines = [f"## Slide {i}"]
@@ -602,11 +798,22 @@ def rtf_to_text(data: bytes) -> str:
     _check_size(data, "RTF")
     raw = _decode_text(data)
     if not raw.lstrip().startswith("{\\rtf"):
-        raise ConversionError("RTF: missing {\\rtf header (not an RTF document)")
+        raise ConversionError(
+            hinted(
+                "RTF: missing {\\rtf header (not an RTF document)",
+                "pass base64 that decodes to a real RTF file starting with "
+                "{\\rtf; plain text should use a .txt filename instead",
+            )
+        )
     try:
         return _rtf_extract(raw).strip()
     except Exception as exc:
-        raise ConversionError(f"RTF: could not parse document ({exc})") from exc
+        raise ConversionError(
+            hinted(
+                f"RTF: could not parse document ({exc})",
+                "the RTF file appears damaged; re-export it and retry",
+            )
+        ) from exc
 
 
 def epub_to_text(data: bytes) -> str:
@@ -634,11 +841,22 @@ def epub_to_text(data: bytes) -> str:
         if not opf_path:
             opf_path = next((n for n in names if n.lower().endswith(".opf")), None)
         if not opf_path:
-            raise ConversionError("EPUB: no package document (.opf) found")
+            raise ConversionError(
+                hinted(
+                    "EPUB: no package document (.opf) found",
+                    "pass base64 that decodes to a valid EPUB file; the "
+                    "archive is missing its package document",
+                )
+            )
         try:
             opf = _SafeET.fromstring(zf.read(opf_path))
         except Exception as exc:
-            raise ConversionError(f"EPUB: unreadable package document ({exc})") from exc
+            raise ConversionError(
+                hinted(
+                    f"EPUB: unreadable package document ({exc})",
+                    "the EPUB package document is damaged; re-export the EPUB and retry",
+                )
+            ) from exc
         manifest: dict[str, str] = {}
         spine: list[str] = []
         for el in opf.iter():
@@ -662,7 +880,13 @@ def epub_to_text(data: bytes) -> str:
             if text:
                 chapters.append(text)
         if not chapters:
-            raise ConversionError("EPUB: no readable content documents found")
+            raise ConversionError(
+                hinted(
+                    "EPUB: no readable content documents found",
+                    "the EPUB contains no readable chapters; verify the "
+                    "file opens in an e-reader and retry",
+                )
+            )
         return "\n\n".join(chapters)
     finally:
         zf.close()
@@ -688,7 +912,13 @@ def json_to_text(data: bytes) -> str:
     try:
         obj = json.loads(_decode_text(data))
     except ValueError as exc:
-        raise ConversionError(f"JSON: invalid document ({exc})") from exc
+        raise ConversionError(
+            hinted(
+                f"JSON: invalid document ({exc})",
+                "pass base64 that decodes to valid JSON; check for trailing "
+                "commas or unquoted keys near the reported position",
+            )
+        ) from exc
     return json.dumps(obj, indent=2, ensure_ascii=False)
 
 
@@ -698,7 +928,13 @@ def xml_to_text(data: bytes) -> str:
     try:
         root = _SafeET.fromstring(data)
     except Exception as exc:
-        raise ConversionError(f"XML: unreadable document ({exc})") from exc
+        raise ConversionError(
+            hinted(
+                f"XML: unreadable document ({exc})",
+                "pass base64 that decodes to well-formed XML; check for "
+                "unclosed tags near the reported position",
+            )
+        ) from exc
     chunks = [t.strip() for t in root.itertext() if t and t.strip()]
     return "\n".join(chunks)
 
@@ -756,7 +992,16 @@ def convert_document(data: bytes, filename: str) -> str:
         return pdf_to_markdown(data)
     supported = ", ".join(SUPPORTED_DOCUMENT_EXTENSIONS)
     if ext:
-        raise ConversionError(f"document: unsupported extension '.{ext}' (supported: {supported})")
+        raise ConversionError(
+            hinted(
+                f"document: unsupported extension '.{ext}' (supported: {supported})",
+                "set filename to the original filename with a supported "
+                "extension, or convert the file to a supported format first",
+            )
+        )
     raise ConversionError(
-        f"document: cannot determine type from filename {filename!r} (supported: {supported})"
+        hinted(
+            f"document: cannot determine type from filename {filename!r} (supported: {supported})",
+            "include the file extension in filename, e.g. 'report.pdf' or 'notes.docx'",
+        )
     )
