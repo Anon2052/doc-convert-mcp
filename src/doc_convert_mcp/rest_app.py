@@ -342,6 +342,88 @@ class UrlRequest(BaseModel):
     url: str = Field(min_length=8, max_length=2048)
 
 
+# Transport-level rejects that FastMCP/Starlette emit as text/plain on the
+# MCP surface (MCPize rescan 2026-12-08: "does not return proper JSON-RPC
+# error format" persisted after the middleware-envelope fix because these
+# originate inside the MCP sub-app, below our middleware). Map each to a
+# JSON-RPC error code; HTTP status and headers (e.g. Allow on 405) are
+# preserved, only the body becomes an envelope.
+_MCP_PLAINTEXT_ERROR_CODES = {
+    400: -32600,  # Invalid Request (e.g. bad Content-Type)
+    403: -32600,  # Invalid Request (forbidden Origin)
+    404: -32601,  # Method not found (unknown sub-path under the mount)
+    405: -32600,  # Invalid Request (GET/HEAD on a POST-only endpoint)
+    421: -32600,  # Invalid Request (misdirected Host)
+}
+_MCP_PLAINTEXT_ERROR_MESSAGES = {
+    400: "Invalid request",
+    403: "Forbidden",
+    404: "Method not found",
+    405: "Method not allowed",
+    421: "Misdirected request",
+}
+
+
+class _McpEnvelopeMiddleware:
+    """Rewrite plain-text transport errors on the MCP surface as envelopes.
+
+    Successful and JSON-RPC responses pass through untouched (streaming
+    included); only small text/plain error bodies for the statuses above
+    are buffered and replaced with a JSON-RPC 2.0 error envelope.
+    """
+
+    def __init__(self, app) -> None:  # noqa: ANN001, ANN204
+        self._app = app
+
+    async def __call__(self, scope, receive, send) -> None:  # noqa: ANN001, ANN202
+        if scope.get("type") != "http":
+            await self._app(scope, receive, send)
+            return
+        start: dict = {}
+        chunks: list[bytes] = []
+        buffering = False
+
+        async def _send(message):  # noqa: ANN001, ANN202
+            nonlocal buffering
+            if message["type"] == "http.response.start":
+                headers = {
+                    k.decode("latin-1").lower(): v.decode("latin-1")
+                    for k, v in message.get("headers", [])
+                }
+                ctype = headers.get("content-type", "")
+                if message["status"] in _MCP_PLAINTEXT_ERROR_CODES and not ctype.startswith(
+                    "application/json"
+                ):
+                    buffering = True
+                    start.update(message)
+                    return
+                await send(message)
+                return
+            if buffering and message["type"] == "http.response.body":
+                chunks.append(message.get("body", b""))
+                if message.get("more_body"):
+                    return
+                status = start["status"]
+                text = b"".join(chunks).decode("utf-8", "replace").strip()
+                resp = jsonrpc_error_response(
+                    status,
+                    _MCP_PLAINTEXT_ERROR_CODES[status],
+                    text or _MCP_PLAINTEXT_ERROR_MESSAGES[status],
+                )
+                # Preserve non-body headers from the original response
+                # (Allow on 405, etc.); JSONResponse supplies its own
+                # content-type/content-length.
+                for k, v in start.get("headers", []):
+                    name = k.decode("latin-1").lower()
+                    if name not in ("content-type", "content-length"):
+                        resp.headers[name] = v.decode("latin-1")
+                await resp(scope, receive, send)
+                return
+            await send(message)
+
+        await self._app(scope, receive, _send)
+
+
 class _BareMcpAsgi:
     """Serve the MCP ASGI app on a bare mount path (no trailing slash).
 
@@ -384,6 +466,7 @@ def create_app(rate_limit: str | None = None) -> FastAPI:
         path="/",
         transport="streamable-http",
         stateless_http=True,
+        json_response=True,
         # Stateless by design: session IDs are server-optional in the
         # MCP spec, and per-call x402 payment is stateless. Host/Origin
         # validation is the spec-required DNS-rebinding defense;
@@ -396,6 +479,7 @@ def create_app(rate_limit: str | None = None) -> FastAPI:
     limit = rate_limit or DEFAULT_RATE_LIMIT
     # H-5: the MCP surface gets its own per-IP rate limiter — SlowAPI's
     # default_limits cannot cover a Starlette Mount (see _McpRateLimitMiddleware).
+    mcp_asgi = _McpEnvelopeMiddleware(mcp_asgi)
     mcp_asgi = _McpRateLimitMiddleware(mcp_asgi, _parse_per_minute(limit), _mcp_scope_key)
 
     # Per-tool MCP apps (2026-11-21 per-tool-URL round): one single-tool
@@ -408,13 +492,14 @@ def create_app(rate_limit: str | None = None) -> FastAPI:
             path="/",
             transport="streamable-http",
             stateless_http=True,
+            json_response=True,
             host_origin_protection=True,
             allowed_hosts=mcp_allowed_hosts(),
             allowed_origins=mcp_allowed_origins(),
         )
         lifespans.append(tool_asgi.lifespan)  # capture BEFORE wrapping
         tool_asgis[tool_name] = _McpRateLimitMiddleware(
-            tool_asgi, _parse_per_minute(limit), _mcp_scope_key
+            _McpEnvelopeMiddleware(tool_asgi), _parse_per_minute(limit), _mcp_scope_key
         )
 
     @asynccontextmanager
