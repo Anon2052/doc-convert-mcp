@@ -546,6 +546,13 @@ class _McpEnvelopeMiddleware:
         if rewrite is None:
             return None
         new_message, data = rewrite
+        if isinstance(error.get("data"), str) and error["data"]:
+            data["method"] = error["data"]
+        elif isinstance(error.get("data"), dict):
+            # Keep structured context the SDK attached (e.g. the
+            # missing resource URI) alongside the hint/example.
+            for key, value in error["data"].items():
+                data.setdefault(key, value)
         # Preserve the envelope (jsonrpc, id, any extra keys) and the
         # error code exactly; only message and data change.
         new_error = {**error, "message": new_message, "data": data}
