@@ -359,3 +359,99 @@ def test_transport_oversized_invalid_args_get_generic_hint(client):
         -32602,
     )
     assert '"params" must be a JSON object' in body["error"]["message"]
+
+
+# --- Structured error form + plain corrective phrasing (rubric round 3) ---
+# Error results carry the same guidance as machine-readable
+# structuredContent, validation problems read as "must be ..." fix
+# instructions with a valid example, and prompts/resources not-found
+# errors are hinted like every other error surface.
+
+
+def _structured_error(body: dict) -> dict:
+    result = body["result"]
+    assert result["isError"] is True
+    return result["structuredContent"]["error"]
+
+
+def _post_raw(client, payload):
+    return client.post("/mcp", json=payload, headers=HEADERS)
+
+
+def test_missing_pdf_arg_error_has_structured_form(client):
+    body = _call(client, "pdf_to_markdown", {})
+    err = _structured_error(body)
+    assert err["code"] == "invalid_arguments"
+    assert err["tool"] == "pdf_to_markdown"
+    assert "pdf_base64" in err["message"]
+    assert "Hint:" in err["message"]
+    assert err["hint"]
+    assert err["example"]["arguments"] == {"pdf_base64": "JVBERi0xLjQK...", "max_pages": 100}
+    assert err["problems"][0]["argument"] == "pdf_base64"
+
+
+def test_validation_text_uses_plain_corrective_phrasing(client):
+    text = _error_text(_call(client, "pdf_to_markdown", {}))
+    assert "'pdf_base64' must be a non-empty base64 string" in text
+    assert "Valid example:" in text
+    text = _error_text(_call(client, "pdf_to_markdown", {"pdf_base64": B64_TXT, "max_pages": "x"}))
+    assert "'max_pages' must be an integer between 1 and 1000" in text
+    assert "Valid example: 100" in text
+    assert "unable to parse" not in text  # no raw validator wording
+    text = _error_text(_call(client, "url_to_clean_text", {"url": 42}))
+    assert "'url' must be a public http(s) URL" in text
+
+
+def test_multi_problem_error_lists_each_argument(client):
+    body = _call(client, "pdf_to_markdown", {"pdf_base64": 42, "max_pages": "x"})
+    err = _structured_error(body)
+    assert {p["argument"] for p in err["problems"]} == {"pdf_base64", "max_pages"}
+    text = _error_text(body)
+    assert "'pdf_base64' must be" in text and "'max_pages' must be" in text
+
+
+def test_domain_error_has_structured_form(client):
+    body = _call(client, "url_to_clean_text", {"url": "ftp://example.com/file"})
+    err = _structured_error(body)
+    assert err["code"] == "tool_error"
+    assert "only http(s)" in err["message"]
+    assert "http" in err["hint"]
+    assert err["example"]["arguments"] == {"url": "https://example.com/article"}
+
+
+def test_unknown_tool_error_has_structured_form(client):
+    body = _call(client, "no_such_tool", {})
+    err = _structured_error(body)
+    assert err["code"] == "unknown_tool"
+    assert "pdf_to_markdown" in err["hint"] and "url_to_clean_text" in err["hint"]
+
+
+def test_prompts_get_unknown_prompt_hinted(client):
+    r = _post_raw(
+        client,
+        {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "prompts/get",
+            "params": {"name": "nope", "arguments": {}},
+        },
+    )
+    assert r.status_code == 200
+    err = r.json()["error"]
+    assert err["code"] == -32602
+    assert "Unknown prompt" in err["message"]
+    assert "Hint:" in err["message"]
+    assert "prompts/list" in err["data"]["hint"]
+
+
+def test_resources_read_not_found_hinted(client):
+    r = _post_raw(
+        client,
+        {"jsonrpc": "2.0", "id": 7, "method": "resources/read", "params": {"uri": "file:///nope"}},
+    )
+    assert r.status_code == 200
+    err = r.json()["error"]
+    assert err["code"] == -32602
+    assert "Hint:" in err["message"]
+    assert err["data"]["uri"] == "file:///nope"  # SDK context preserved
+    assert err["data"]["example"] == {"uri": "skill://doc-convert-mcp/SKILL.md"}
