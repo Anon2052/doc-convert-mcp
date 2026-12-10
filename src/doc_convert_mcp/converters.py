@@ -60,6 +60,13 @@ URL_USER_AGENT = "doc-convert-mcp/0.1.0 (+https://github.com/Anon2052/doc-conver
 # ocr_image() after Image.open() (header parse only) and before img.load()
 # (the call that would invoke Ghostscript for EPS).
 OCR_IMAGE_FORMATS = frozenset({"PNG", "JPEG", "MPO", "TIFF", "BMP", "GIF", "WEBP", "PPM"})
+# Deliberate pixel cap for OCR inputs (v2.7.0 checklist, 2026-12-09): Pillow's
+# default decompression-bomb guard only errors above ~2x89M pixels, so a
+# crafted image inside the 25 MB input cap could transiently allocate several
+# hundred MB during load() before rejection. 40M pixels (~6325x6325) is far
+# above any legitimate OCR page scan while bounding worst-case decode memory
+# to roughly 160 MB (RGBA). Checked from the header dimensions before load().
+MAX_OCR_PIXELS = 40_000_000
 
 
 class ConversionError(Exception):
@@ -154,6 +161,17 @@ def ocr_image(data: bytes, lang: str = "eng") -> str:
                 f"image: format {img.format!r} is not supported for OCR "
                 f"(allowed: {', '.join(sorted(OCR_IMAGE_FORMATS))})",
                 "convert the image to PNG or JPEG first, then retry",
+            )
+        )
+    # Pixel cap BEFORE load(): img.size comes from the header, so an
+    # oversized image is rejected without decoding a single pixel.
+    width, height = img.size
+    if width * height > MAX_OCR_PIXELS:
+        raise ConversionError(
+            hinted(
+                f"image: {width}x{height} ({width * height:,} pixels) exceeds "
+                f"the {MAX_OCR_PIXELS:,}-pixel OCR limit",
+                "downscale the image (e.g. to under 6000x6000) and retry",
             )
         )
     try:
