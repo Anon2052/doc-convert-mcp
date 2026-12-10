@@ -51,7 +51,7 @@ def test_server_info_version_matches_registry():
 
     info = _run(go(mcp))
     assert info.name == "doc-convert-mcp"
-    assert info.version == SERVER_VERSION == "4.1.4"
+    assert info.version == SERVER_VERSION == "4.1.5"
     for tool_name, server in TOOL_SERVERS.items():
         tool_info = _run(go(server))
         assert tool_info.name == f"doc-convert-mcp-{tool_name}"
