@@ -1018,6 +1018,60 @@ def build_discovery_manifest() -> dict:
 
 _BAZAAR_SCHEMA_URL = "https://json-schema.org/draft/2020-12/schema"
 
+# Example inputs below are sent VERBATIM by directory canary checkers
+# (PayAPI et al.), which pay first and then execute the example: a
+# truncated or filename-only example settles payment, fails conversion,
+# and gets the listing rejected. Every payload is therefore a complete,
+# executable tiny document, and tests/test_payapi_canary_examples.py
+# executes each one against its handler. Payloads:
+#   PDF  584 bytes, 1 page, text "Hello PDF" (hand-built, xref computed)
+#   PNG  554 bytes, 360x120 bilevel, text "Hello OCR" (DejaVu Sans Bold)
+#   CSV   24 bytes, "col1,col2\nvalue1,value2\n"
+#   DOCX 909 bytes, minimal OOXML package ([Content_Types].xml,
+#        _rels/.rels, word/document.xml), text "Hello DOCX"
+_EXAMPLE_URL = "https://ioconnex.dev/trust"
+_EXAMPLE_CSV_B64 = "Y29sMSxjb2wyCnZhbHVlMSx2YWx1ZTIK"
+_EXAMPLE_PDF_B64 = (
+    "JVBERi0xLjQKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyAvUGFnZXMgMiAwIFIgPj4KZW5kb2JqCjIgMCBv"
+    "YmoKPDwgL1R5cGUgL1BhZ2VzIC9LaWRzIFszIDAgUl0gL0NvdW50IDEgPj4KZW5kb2JqCjMgMCBvYmoKPDwg"
+    "L1R5cGUgL1BhZ2UgL1BhcmVudCAyIDAgUiAvTWVkaWFCb3ggWzAgMCA2MTIgNzkyXSAvQ29udGVudHMgNCAw"
+    "IFIgL1Jlc291cmNlcyA8PCAvRm9udCA8PCAvRjEgNSAwIFIgPj4gPj4gPj4KZW5kb2JqCjQgMCBvYmoKPDwg"
+    "L0xlbmd0aCA0MSA+PgpzdHJlYW0KQlQgL0YxIDI0IFRmIDEwMCA3MDAgVGQgKEhlbGxvIFBERikgVGogRVQK"
+    "ZW5kc3RyZWFtCmVuZG9iago1IDAgb2JqCjw8IC9UeXBlIC9Gb250IC9TdWJ0eXBlIC9UeXBlMSAvQmFzZUZv"
+    "bnQgL0hlbHZldGljYSA+PgplbmRvYmoKeHJlZgowIDYKMDAwMDAwMDAwMCA2NTUzNSBmIAowMDAwMDAwMDA5"
+    "IDAwMDAwIG4gCjAwMDAwMDAwNTggMDAwMDAgbiAKMDAwMDAwMDExNSAwMDAwMCBuIAowMDAwMDAwMjQxIDAw"
+    "MDAwIG4gCjAwMDAwMDAzMzIgMDAwMDAgbiAKdHJhaWxlcgo8PCAvU2l6ZSA2IC9Sb290IDEgMCBSID4+CnN0"
+    "YXJ0eHJlZgo0MDIKJSVFT0Y="
+)
+_EXAMPLE_PNG_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAWgAAAB4AQAAAAD3P1VXAAAB8UlEQVR42u2XTY7iMBBGn0NEZ4E0XvZiJHIE"
+    "btA5CkepuQFH6KOEG3CEjMQBTIuFGyV4FnZ+SECB0WxGclZxeFWu+qrKCcrxwpUQ6UhHOtKRjvR/QjcJSv7O"
+    "9ykB+KXHtCpQxYTeuQIa+eK3UrO+nXCAI06AfI6+wBkqKAEzR1u4QgjwPEcbcLhnNakAuYbFdY4uF5YS1tVz"
+    "eq+WULP9CW/GzdGiFZVFFkA29X1Kw83eq5sjoEAgndK7JpSlOIJXw5ikE/GWdhKeX/BmBcXjrrrCoS1L34fp"
+    "A7oG25albBV+6NsOylIBCLmtghpqSO8VmIWpfVnaJrrZd6zJKgu7/5iMj03GdKVDRrLZ2lv4W9+pfLso9CS/"
+    "dEyXua/I3W/V94mc+9ZUvusxvX3pPPkc0h9zn8rmJd92lhaqLLcAb2U9Q9/8spk++3B3oq+fnGJKyvY2m85l"
+    "N9xi09B1Wl/pbYZ0OyiqtxZwYS5l7Nu0E1AaADGOPEOau5nnlqMP5PCZAZwvkLI7AokPZ+j74vJwVAhA0WQU"
+    "cMrv+tYu6RLQ4ciWpM2lGtFZF5InNag+5bHvrnm11yeDpJNPzIhOBpsIsIQV5N60GPtWwhKAJYuw3sB7eCX6"
+    "JnT9ZdpFufZr5Zxzsu4JFf8xRjrSkY50pCP9j+k/4i+2GLtIyJ8AAAAASUVORK5CYII="
+)
+_EXAMPLE_DOCX_B64 = (
+    "UEsDBBQAAAAIAAAAIQB5bjPX6AAAAK0BAAATAAAAW0NvbnRlbnRfVHlwZXNdLnhtbH1QyU7DMBD9FWuuKHHg"
+    "gBCK0wPLETiUDxjZk8SqN3nc0v49Tlt6QIXjzFv1+tXeO7GjzDYGBbdtB4KCjsaGScHn+rV5AMEFg0EXAyk4"
+    "EMNq6NeHRCyqNrCCuZT0KCXrmTxyGxOFiowxeyz1zJNMqDc4kbzrunupYygUSlMWDxj6Zxpx64p42df3qUcm"
+    "xyCeTsQlSwGm5KzGUnG5C+ZXSnNOaKvyyOHZJr6pBJBXExbk74Cz7r0Ok60h8YG5vKGvLPkVs5Em6q2vyvZ/"
+    "mys94zhaTRf94pZy1MRcF/euvSAebfjpL49zD99QSwMEFAAAAAgAAAAhAJv9N+qtAAAAKQEAAAsAAABfcmVs"
+    "cy8ucmVsc43POw7CMAwG4KtE3mlaBoRQ0y4IqSsqB7ASN61oHkrCo7cnAwNFDIy2f3+W6/ZpZnanECdnBVRF"
+    "CYysdGqyWsClP232wGJCq3B2lgQsFKFt6jPNmPJKHCcfWTZsFDCm5A+cRzmSwVg4TzZPBhcMplwGzT3KK2ri"
+    "27Lc8fBpwNpknRIQOlUB6xdP/9huGCZJRydvhmz6ceIrkWUMmpKAhwuKq3e7yCzwpuarF5sXUEsDBBQAAAAI"
+    "AAAAIQCKa4FooAAAANMAAAARAAAAd29yZC9kb2N1bWVudC54bWxFjjEPwiAQhf8KYbdUB2OaUgeNcXPRxBXh"
+    "bJvAHQG09t8LdXD5Xl4u9+W1+4+z7A0hjoSSr6uaM0BNZsRe8tv1tNpxFpNCoywhSD5D5PuunRpD+uUAE8sC"
+    "jM0k+ZCSb4SIegCnYkUeMN+eFJxKuYZeTBSMD6Qhxux3VmzqeiucGpEX5YPMXNIXhILUncFaYsfL4d6K0gvD"
+    "Qr/w9yP+e7ovUEsBAhQDFAAAAAgAAAAhAHluM9foAAAArQEAABMAAAAAAAAAAAAAAIABAAAAAFtDb250ZW50"
+    "X1R5cGVzXS54bWxQSwECFAMUAAAACAAAACEAm/036q0AAAApAQAACwAAAAAAAAAAAAAAgAEZAQAAX3JlbHMv"
+    "LnJlbHNQSwECFAMUAAAACAAAACEAimuBaKAAAADTAAAAEQAAAAAAAAAAAAAAgAHvAQAAd29yZC9kb2N1bWVu"
+    "dC54bWxQSwUGAAAAAAMAAwC5AAAAvgIAAAAA"
+)
+
 #: Per-tool discovery metadata for the MCP surface. ``input_schema`` mirrors
 #: the FastMCP-generated argument schema of each tool in mcp_server.py;
 #: ``output_schema`` / ``output_example`` describe the tool's return value.
@@ -1032,9 +1086,9 @@ _BAZAAR_TOOLS: dict[str, dict] = {
             },
             "required": ["pdf_base64"],
         },
-        "example_args": {"pdf_base64": "JVBERi0xLjQK", "max_pages": 100},
+        "example_args": {"pdf_base64": _EXAMPLE_PDF_B64, "max_pages": 100},
         "output_schema": {"type": "string"},
-        "output_example": "# Example document\n\nConverted markdown text.",
+        "output_example": "## Page 1\n\nHello PDF",
     },
     "ocr_image": {
         "description": "Run OCR on an image and return the recognized text.",
@@ -1046,9 +1100,9 @@ _BAZAAR_TOOLS: dict[str, dict] = {
             },
             "required": ["image_base64"],
         },
-        "example_args": {"image_base64": "iVBORw0KGgo=", "lang": "eng"},
+        "example_args": {"image_base64": _EXAMPLE_PNG_B64, "lang": "eng"},
         "output_schema": {"type": "string"},
-        "output_example": "Example OCR text.",
+        "output_example": "Hello OCR",
     },
     "parse_spreadsheet": {
         "description": "Parse a CSV or XLSX spreadsheet into Markdown tables.",
@@ -1060,9 +1114,9 @@ _BAZAAR_TOOLS: dict[str, dict] = {
             },
             "required": ["file_base64", "filename"],
         },
-        "example_args": {"file_base64": "Y29sMSxjb2wyCg==", "filename": "data.csv"},
+        "example_args": {"file_base64": _EXAMPLE_CSV_B64, "filename": "data.csv"},
         "output_schema": {"type": "string"},
-        "output_example": "| col1 | col2 |\n| --- | --- |",
+        "output_example": "## data.csv\n\n| col1 | col2 |\n| --- | --- |\n| value1 | value2 |",
     },
     "url_to_clean_text": {
         "description": "Fetch a public http(s) URL and return its main text content as plain text.",
@@ -1071,7 +1125,7 @@ _BAZAAR_TOOLS: dict[str, dict] = {
             "properties": {"url": {"type": "string"}},
             "required": ["url"],
         },
-        "example_args": {"url": "https://example.com/article"},
+        "example_args": {"url": _EXAMPLE_URL},
         "output_schema": {"type": "string"},
         "output_example": "Example page text.",
     },
@@ -1088,85 +1142,100 @@ _BAZAAR_TOOLS: dict[str, dict] = {
             },
             "required": ["file_base64", "filename"],
         },
-        "example_args": {"file_base64": "UEsDBA==", "filename": "report.docx"},
+        "example_args": {"file_base64": _EXAMPLE_DOCX_B64, "filename": "report.docx"},
         "output_schema": {"type": "string"},
-        "output_example": "# Example document\n\nConverted markdown text.",
+        "output_example": "Hello DOCX",
     },
 }
 
-#: Per-route discovery metadata for the REST surface. The three conversion
-#: routes take multipart file uploads (``file`` form field); /convert/url
-#: takes a JSON body (the UrlRequest model in rest_app.py). Output shapes
-#: mirror the route handlers' return values.
+#: Per-route discovery metadata for the REST surface. Declared as JSON
+#: bodies carrying base64 payloads (the form canary checkers execute
+#: verbatim); the conversion routes ALSO still accept multipart file
+#: uploads (``file`` form field) for existing callers — see rest_app.py.
+#: Output shapes mirror the route handlers' return values.
 _BAZAAR_ROUTES: dict[str, dict] = {
     "/convert/pdf": {
         "tool": "pdf_to_markdown",
-        "body_type": "form-data",
-        "body_example": {"file": "example.pdf"},
+        "body_type": "json",
+        "body_example": {"pdf_base64": _EXAMPLE_PDF_B64},
         "body_schema": {
             "type": "object",
-            "properties": {"file": {"type": "string", "format": "binary"}},
-            "required": ["file"],
+            "properties": {
+                "pdf_base64": {"type": "string"},
+                "max_pages": {"type": "integer", "default": 100},
+            },
+            "required": ["pdf_base64"],
         },
         "output_schema": {
             "type": "object",
             "properties": {"markdown": {"type": "string"}},
             "required": ["markdown"],
         },
-        "output_example": {"markdown": "# Example document\n\nConverted markdown text."},
+        "output_example": {"markdown": "## Page 1\n\nHello PDF"},
     },
     "/convert/ocr": {
         "tool": "ocr_image",
-        "body_type": "form-data",
-        "body_example": {"file": "example.png"},
+        "body_type": "json",
+        "body_example": {"image_base64": _EXAMPLE_PNG_B64, "lang": "eng"},
         "body_schema": {
             "type": "object",
-            "properties": {"file": {"type": "string", "format": "binary"}},
-            "required": ["file"],
+            "properties": {
+                "image_base64": {"type": "string"},
+                "lang": {"type": "string", "default": "eng"},
+            },
+            "required": ["image_base64"],
         },
         "output_schema": {
             "type": "object",
             "properties": {"text": {"type": "string"}},
             "required": ["text"],
         },
-        "output_example": {"text": "Example OCR text."},
+        "output_example": {"text": "Hello OCR"},
     },
     "/convert/spreadsheet": {
         "tool": "parse_spreadsheet",
-        "body_type": "form-data",
-        "body_example": {"file": "example.csv"},
+        "body_type": "json",
+        "body_example": {"file_base64": _EXAMPLE_CSV_B64, "filename": "data.csv"},
         "body_schema": {
             "type": "object",
-            "properties": {"file": {"type": "string", "format": "binary"}},
-            "required": ["file"],
+            "properties": {
+                "file_base64": {"type": "string"},
+                "filename": {"type": "string"},
+            },
+            "required": ["file_base64", "filename"],
         },
         "output_schema": {
             "type": "object",
             "properties": {"markdown": {"type": "string"}},
             "required": ["markdown"],
         },
-        "output_example": {"markdown": "| col1 | col2 |\n| --- | --- |"},
+        "output_example": {
+            "markdown": "## data.csv\n\n| col1 | col2 |\n| --- | --- |\n| value1 | value2 |"
+        },
     },
     "/convert/file": {
         "tool": "convert_document",
-        "body_type": "form-data",
-        "body_example": {"file": "report.docx"},
+        "body_type": "json",
+        "body_example": {"file_base64": _EXAMPLE_DOCX_B64, "filename": "report.docx"},
         "body_schema": {
             "type": "object",
-            "properties": {"file": {"type": "string", "format": "binary"}},
-            "required": ["file"],
+            "properties": {
+                "file_base64": {"type": "string"},
+                "filename": {"type": "string"},
+            },
+            "required": ["file_base64", "filename"],
         },
         "output_schema": {
             "type": "object",
             "properties": {"markdown": {"type": "string"}},
             "required": ["markdown"],
         },
-        "output_example": {"markdown": "# Example document\n\nConverted markdown text."},
+        "output_example": {"markdown": "Hello DOCX"},
     },
     "/convert/url": {
         "tool": "url_to_clean_text",
         "body_type": "json",
-        "body_example": {"url": "https://example.com/article"},
+        "body_example": {"url": _EXAMPLE_URL},
         "body_schema": {
             "type": "object",
             "properties": {"url": {"type": "string"}},

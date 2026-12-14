@@ -94,6 +94,18 @@ curl -X POST http://localhost:8000/convert/url \
   -d '{"url":"https://example.com/article"}' | jq .text
 ```
 
+The file-conversion routes (`/convert/pdf`, `/convert/ocr`,
+`/convert/spreadsheet`, `/convert/file`, and their `/paid/*` twins) also
+accept JSON bodies carrying the file base64-encoded — `{"pdf_base64": ...}`
+(optional `max_pages`), `{"image_base64": ..., "lang": "eng"}`, or
+`{"file_base64": ..., "filename": "data.csv"}`:
+
+```bash
+curl -X POST http://localhost:8000/convert/pdf \
+  -H "Content-Type: application/json" \
+  -d "{\"pdf_base64\":\"$(base64 -w0 report.pdf)\"}" | jq .markdown
+```
+
 Rate limiting: 60 requests/minute per IP on conversion endpoints
 (override with `RATE_LIMIT`, e.g. `RATE_LIMIT="600/hour"`).
 `/health` is never rate-limited.
