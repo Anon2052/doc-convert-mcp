@@ -6,6 +6,8 @@ Run with:  uvicorn doc_convert_mcp.rest_app:app --host 0.0.0.0 --port 8000
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import collections
 import ipaddress
 import json
@@ -15,12 +17,13 @@ import threading
 import time
 from contextlib import AsyncExitStack, asynccontextmanager
 
-from fastapi import FastAPI, File, Request, UploadFile
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from slowapi import Limiter
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
+from starlette.datastructures import UploadFile
 from starlette.responses import FileResponse, Response
 from starlette.routing import Route
 
@@ -34,6 +37,7 @@ from .billing import (
     subscriber_key_valid,
 )
 from .converters import (
+    MAX_FILE_BYTES,
     ConversionError,
     convert_document,
     ocr_image,
@@ -41,7 +45,7 @@ from .converters import (
     pdf_to_markdown,
 )
 from .converters import url_to_clean_text as _url_to_clean_text
-from .errors import transport_error_rewrite
+from .errors import hinted, transport_error_rewrite
 from .legal_docs import PRIVACY_POLICY, REFUND_POLICY, SUPPORT_PAGE, TERMS_OF_SERVICE
 from .mcp_server import TOOL_SERVERS, mcp
 from .x402 import (
@@ -287,9 +291,11 @@ class _UploadSizeLimitMiddleware:
 
     FastAPI's UploadFile spools to memory/disk per request; a 10GB declared
     Content-Length on /convert/* would tie up workers for minutes. This
-    pure-ASGI middleware 413s any /convert/* POST whose declared
-    Content-Length exceeds MAX_UPLOAD_BYTES. Chunked uploads with no
-    Content-Length are caught by _read_upload_capped's running total.
+    pure-ASGI middleware 413s any /convert/* or /paid/convert/* POST whose
+    declared Content-Length exceeds MAX_UPLOAD_BYTES (multipart uploads
+    and JSON base64 bodies alike). Chunked bodies with no Content-Length
+    are caught by the running totals in _read_upload_capped /
+    _read_body_capped.
     """
 
     def __init__(self, app) -> None:  # noqa: ANN001, ANN204
@@ -298,7 +304,7 @@ class _UploadSizeLimitMiddleware:
     async def __call__(self, scope, receive, send) -> None:  # noqa: ANN001, ANN202
         if scope.get("type") == "http" and scope.get("method") == "POST":
             path = scope.get("path", "")
-            if path.startswith("/convert/"):
+            if path.startswith(("/convert/", "/paid/convert/")):
                 headers = {
                     k.decode("latin-1").lower(): v.decode("latin-1")
                     for k, v in scope.get("headers", [])
@@ -338,6 +344,191 @@ async def _read_upload_capped(file: UploadFile, max_bytes: int = MAX_UPLOAD_BYTE
             raise ConversionError(f"upload: {total} bytes exceeds {max_bytes} byte limit")
         chunks.append(chunk)
     return b"".join(chunks)
+
+
+# --- JSON alternative bodies for the conversion routes ----------------------
+# Directory canary checkers (PayAPI et al.) execute the bazaar example body
+# verbatim; a multipart example can only name a file, never carry its
+# bytes, so the declared examples are JSON bodies with base64 payloads
+# ({"pdf_base64": ...}, {"image_base64": ..., "lang": "eng"},
+# {"file_base64": ..., "filename": ...}). The routes therefore dispatch
+# on Content-Type: multipart/form-data keeps the original `file` upload
+# path byte-for-byte, application/json decodes the base64 field. Errors
+# raise ConversionError with a Hint:, so both surfaces answer the same
+# structured 422 shape as a corrupt upload.
+
+
+async def _read_body_capped(request: Request, max_bytes: int = MAX_UPLOAD_BYTES) -> bytes:
+    """Stream a request body with a running size cap (chunked-body twin of
+    _read_upload_capped; declared lengths are 413'd by the middleware)."""
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > max_bytes:
+            raise ConversionError(
+                hinted(
+                    f"request body: {total} bytes exceeds {max_bytes} byte limit",
+                    "inputs are limited to 25 MB decoded; split the file or "
+                    "convert a smaller excerpt",
+                )
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def _json_body(request: Request, label: str, example: str) -> dict:
+    raw = await _read_body_capped(request)
+    try:
+        body = json.loads(raw)
+    except ValueError as exc:
+        raise ConversionError(
+            hinted(
+                f"{label}: invalid JSON body ({exc})",
+                f"send a JSON object like {example}, or upload the file "
+                "as multipart/form-data in the 'file' field",
+            )
+        ) from exc
+    if not isinstance(body, dict):
+        raise ConversionError(
+            hinted(
+                f"{label}: JSON body must be an object",
+                f"send a JSON object like {example}, or upload the file "
+                "as multipart/form-data in the 'file' field",
+            )
+        )
+    return body
+
+
+def _decode_base64_field(body: dict, field: str, label: str, example: str) -> bytes:
+    value = body.get(field)
+    if not isinstance(value, str) or not value.strip():
+        raise ConversionError(
+            hinted(
+                f"{label}: missing or invalid '{field}'",
+                f"'{field}' must be a non-empty base64 string; send a JSON "
+                f"object like {example}, or upload the file as "
+                "multipart/form-data in the 'file' field",
+            )
+        )
+    try:
+        data = base64.b64decode(value.strip(), validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ConversionError(
+            hinted(
+                f"{label}: invalid base64 in '{field}' ({exc})",
+                "pass standard base64 (A-Z, a-z, 0-9, +, /, = padding) of "
+                "the raw file bytes, with no data: URL prefix or line breaks",
+            )
+        ) from exc
+    if len(data) > MAX_FILE_BYTES:
+        raise ConversionError(
+            hinted(
+                f"{label}: {len(data)} bytes exceeds {MAX_FILE_BYTES} byte limit",
+                "inputs are limited to 25 MB; split the file or convert a smaller excerpt",
+            )
+        )
+    return data
+
+
+def _string_field(
+    extra: dict, field: str, default: str, label: str, *, min_length: int, max_length: int
+) -> str:
+    value = extra.get(field, default)
+    if not isinstance(value, str) or not min_length <= len(value) <= max_length:
+        raise ConversionError(
+            hinted(
+                f"{label}: invalid '{field}'",
+                f"'{field}' must be a string of {min_length}-{max_length} "
+                f"characters, e.g. {default!r}",
+            )
+        )
+    return value
+
+
+def _max_pages_field(extra: dict) -> int:
+    value = extra.get("max_pages", 100)
+    if isinstance(value, str) and value.strip().isdigit():  # multipart form field
+        value = int(value.strip())
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 1000:
+        raise ConversionError(
+            hinted(
+                "PDF: invalid 'max_pages'",
+                "'max_pages' must be an integer between 1 and 1000 (default 100)",
+            )
+        )
+    return value
+
+
+async def _convert_input(
+    request: Request, *, field: str, label: str, example: str, default_filename: str
+) -> tuple[bytes, str, dict]:
+    """Resolve one conversion route's input from either body form.
+
+    Returns ``(data, filename, extra)`` where ``extra`` carries the other
+    fields (JSON body fields, or multipart text fields) for route options
+    like ``lang`` / ``max_pages``.
+    """
+    content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+    if content_type == "multipart/form-data":
+        async with request.form() as form:
+            upload = form.get("file")
+            if not isinstance(upload, UploadFile):
+                raise ConversionError(
+                    hinted(
+                        f"{label}: missing 'file' upload",
+                        "upload the file as multipart/form-data in the "
+                        f"'file' field, or send a JSON object like {example}",
+                    )
+                )
+            data = await _read_upload_capped(upload)
+            filename = upload.filename or default_filename
+            extra = {k: v for k, v in form.items() if isinstance(v, str)}
+        return data, filename, extra
+    if content_type == "application/json" or content_type.endswith("+json"):
+        body = await _json_body(request, label, example)
+        data = _decode_base64_field(body, field, label, example)
+        # Only the file_base64 routes dispatch on filename; pdf/ocr ignore it.
+        filename = (
+            _string_field(body, "filename", default_filename, label, min_length=1, max_length=255)
+            if field == "file_base64"
+            else default_filename
+        )
+        return data, filename, body
+    raise ConversionError(
+        hinted(
+            f"{label}: unsupported Content-Type {content_type or '(none)'!r}",
+            "send multipart/form-data with the file in the 'file' field, "
+            f"or application/json like {example}",
+        )
+    )
+
+
+def _dual_body_openapi(json_properties: dict, json_required: list[str]) -> dict:
+    """OpenAPI requestBody declaring both accepted body forms (the handlers
+    take a bare Request for Content-Type dispatch, so FastAPI cannot infer
+    either schema on its own)."""
+    return {
+        "requestBody": {
+            "required": True,
+            "content": {
+                "multipart/form-data": {
+                    "schema": {
+                        "type": "object",
+                        "properties": {"file": {"type": "string", "format": "binary"}},
+                        "required": ["file"],
+                    }
+                },
+                "application/json": {
+                    "schema": {
+                        "type": "object",
+                        "properties": json_properties,
+                        "required": json_required,
+                    }
+                },
+            },
+        }
+    }
 
 
 class UrlRequest(BaseModel):
@@ -791,43 +982,97 @@ def create_app(rate_limit: str | None = None) -> FastAPI:
 
     # Always-paid alias (2026-10-24): same handler as /convert/pdf, but
     # the middleware never free-tiers /paid/* — unpaid callers get the 402.
-    @app.post("/paid/convert/pdf")
-    @app.post("/convert/pdf")
+    # Both body forms: multipart `file` upload (original) or JSON
+    # {"pdf_base64": ..., "max_pages": 100} (canary-executable example).
+    _pdf_body = _dual_body_openapi(
+        {
+            "pdf_base64": {"type": "string"},
+            "max_pages": {"type": "integer", "default": 100},
+        },
+        ["pdf_base64"],
+    )
+
+    @app.post("/paid/convert/pdf", openapi_extra=_pdf_body)
+    @app.post("/convert/pdf", openapi_extra=_pdf_body)
     @limiter.limit(limit)
-    async def convert_pdf(request: Request, file: UploadFile = File(...)):  # noqa: ANN001, ANN202, B008
-        # H-4: chunked read with running cap — a single await file.read()
-        # buffers an unbounded body into RAM when Content-Length is absent.
-        data = await _read_upload_capped(file)
-        return {"markdown": pdf_to_markdown(data)}
+    async def convert_pdf(request: Request):  # noqa: ANN001, ANN202
+        data, _filename, extra = await _convert_input(
+            request,
+            field="pdf_base64",
+            label="PDF",
+            example='{"pdf_base64": "<base64-encoded PDF bytes>"}',
+            default_filename="upload.pdf",
+        )
+        return {"markdown": pdf_to_markdown(data, max_pages=_max_pages_field(extra))}
 
     # Always-paid alias (2026-11-18): same handler as /convert/ocr, never
     # free-tiered — the Bazaar indexer's unpaid probe gets its 402.
-    @app.post("/paid/convert/ocr")
-    @app.post("/convert/ocr")
+    # JSON form: {"image_base64": ..., "lang": "eng"}.
+    _ocr_body = _dual_body_openapi(
+        {
+            "image_base64": {"type": "string"},
+            "lang": {"type": "string", "default": "eng"},
+        },
+        ["image_base64"],
+    )
+
+    @app.post("/paid/convert/ocr", openapi_extra=_ocr_body)
+    @app.post("/convert/ocr", openapi_extra=_ocr_body)
     @limiter.limit(limit)
-    async def convert_ocr(request: Request, file: UploadFile = File(...)):  # noqa: ANN001, ANN202, B008
-        data = await _read_upload_capped(file)
-        return {"text": ocr_image(data)}
+    async def convert_ocr(request: Request):  # noqa: ANN001, ANN202
+        data, _filename, extra = await _convert_input(
+            request,
+            field="image_base64",
+            label="image",
+            example='{"image_base64": "<base64-encoded image bytes>", "lang": "eng"}',
+            default_filename="upload.png",
+        )
+        lang = _string_field(extra, "lang", "eng", "image", min_length=3, max_length=32)
+        return {"text": ocr_image(data, lang=lang)}
 
     # Always-paid alias (2026-11-18): same handler as /convert/spreadsheet.
-    @app.post("/paid/convert/spreadsheet")
-    @app.post("/convert/spreadsheet")
+    # JSON form: {"file_base64": ..., "filename": "data.csv"}.
+    _spreadsheet_body = _dual_body_openapi(
+        {"file_base64": {"type": "string"}, "filename": {"type": "string"}},
+        ["file_base64", "filename"],
+    )
+
+    @app.post("/paid/convert/spreadsheet", openapi_extra=_spreadsheet_body)
+    @app.post("/convert/spreadsheet", openapi_extra=_spreadsheet_body)
     @limiter.limit(limit)
-    async def convert_spreadsheet(request: Request, file: UploadFile = File(...)):  # noqa: ANN001, ANN202, B008
-        data = await _read_upload_capped(file)
-        return {"markdown": parse_spreadsheet(data, file.filename or "upload.csv")}
+    async def convert_spreadsheet(request: Request):  # noqa: ANN001, ANN202
+        data, filename, _extra = await _convert_input(
+            request,
+            field="file_base64",
+            label="spreadsheet",
+            example='{"file_base64": "<base64-encoded file bytes>", "filename": "data.csv"}',
+            default_filename="upload.csv",
+        )
+        return {"markdown": parse_spreadsheet(data, filename)}
 
     # Unified any-format upload (2026-11-12): dispatch by filename extension
     # via converters.convert_document. Same capped read + rate limit as the
     # other /convert/* routes; x402/free-tier treatment comes from the
     # middleware's /convert/file -> convert_document price mapping.
     # Always-paid alias (2026-11-18): same handler as /convert/file.
-    @app.post("/paid/convert/file")
-    @app.post("/convert/file")
+    # JSON form: {"file_base64": ..., "filename": "report.docx"}.
+    _file_body = _dual_body_openapi(
+        {"file_base64": {"type": "string"}, "filename": {"type": "string"}},
+        ["file_base64", "filename"],
+    )
+
+    @app.post("/paid/convert/file", openapi_extra=_file_body)
+    @app.post("/convert/file", openapi_extra=_file_body)
     @limiter.limit(limit)
-    async def convert_file(request: Request, file: UploadFile = File(...)):  # noqa: ANN001, ANN202, B008
-        data = await _read_upload_capped(file)
-        return {"markdown": convert_document(data, file.filename or "upload")}
+    async def convert_file(request: Request):  # noqa: ANN001, ANN202
+        data, filename, _extra = await _convert_input(
+            request,
+            field="file_base64",
+            label="document",
+            example='{"file_base64": "<base64-encoded file bytes>", "filename": "report.docx"}',
+            default_filename="upload",
+        )
+        return {"markdown": convert_document(data, filename)}
 
     # Always-paid alias (2026-11-18): same handler as /convert/url.
     @app.post("/paid/convert/url")

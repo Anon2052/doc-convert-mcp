@@ -127,19 +127,22 @@ def test_requirements_carry_output_schema_for_rest_routes():
     assert schema["input"]["method"] == "POST"
     assert schema["input"]["discoverable"] is True
     assert schema["input"]["bodyType"] == "json"
-    assert schema["input"]["bodyFields"] == {"url": "https://example.com/article"}
+    assert schema["input"]["bodyFields"] == {"url": "https://ioconnex.dev/trust"}
     assert schema["output"]["required"] == ["text"]
 
 
 def test_requirements_carry_output_schema_for_upload_route():
+    # Declared as a JSON base64 body (canary-executable); multipart
+    # uploads still work but cannot carry example bytes. See
+    # tests/test_payapi_canary_examples.py.
     req = x402_mod.build_payment_requirements(
         Decimal("0.008"),
         "https://convert.ioconnex.dev/convert/pdf",
         "REST /convert/pdf (tool 'pdf_to_markdown')",
     )
     schema = req["outputSchema"]
-    assert schema["input"]["bodyType"] == "form-data"
-    assert schema["input"]["bodyFields"] == {"file": "example.pdf"}
+    assert schema["input"]["bodyType"] == "json"
+    assert schema["input"]["bodyFields"] == {"pdf_base64": x402_mod._EXAMPLE_PDF_B64}
     assert schema["output"]["required"] == ["markdown"]
 
 
@@ -173,8 +176,8 @@ def test_extensions_bazaar_http_and_mcp_forms_validate():
     _validate_bazaar(http_ext)
     assert http_ext["info"]["input"]["type"] == "http"
     assert http_ext["info"]["input"]["method"] == "POST"
-    assert http_ext["info"]["input"]["bodyType"] == "form-data"
-    assert http_ext["info"]["input"]["body"] == {"file": "example.pdf"}
+    assert http_ext["info"]["input"]["bodyType"] == "json"
+    assert http_ext["info"]["input"]["body"] == {"pdf_base64": x402_mod._EXAMPLE_PDF_B64}
 
     mcp_ext = x402_mod._bazaar_extension(
         "https://convert.ioconnex.dev/mcp", "MCP tool 'parse_spreadsheet'"
@@ -206,7 +209,7 @@ def test_challenge_carries_extensions_for_rest_route(monkeypatch):
     bazaar = body["extensions"]["bazaar"]
     _validate_bazaar(bazaar)
     assert bazaar["info"]["input"]["type"] == "http"
-    assert bazaar["info"]["input"]["body"] == {"url": "https://example.com/article"}
+    assert bazaar["info"]["input"]["body"] == {"url": "https://ioconnex.dev/trust"}
 
 
 def test_challenge_carries_extensions_for_mcp_tool_call(monkeypatch):
