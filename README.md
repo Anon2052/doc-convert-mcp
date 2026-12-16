@@ -69,7 +69,7 @@ Secure Credentials Store. Example tool call once connected:
 ```json
 {
   "tool": "url_to_clean_text",
-  "arguments": { "url": "https://example.com/article" }
+  "arguments": { "url": "https://ioconnex.dev/trust" }
 }
 ```
 
@@ -91,7 +91,7 @@ curl -X POST http://localhost:8000/convert/spreadsheet \
 # URL -> clean text
 curl -X POST http://localhost:8000/convert/url \
   -H "Content-Type: application/json" \
-  -d '{"url":"https://example.com/article"}' | jq .text
+  -d '{"url":"https://ioconnex.dev/trust"}' | jq .text
 ```
 
 The file-conversion routes (`/convert/pdf`, `/convert/ocr`,

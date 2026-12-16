@@ -416,7 +416,7 @@ def test_domain_error_has_structured_form(client):
     assert err["code"] == "tool_error"
     assert "only http(s)" in err["message"]
     assert "http" in err["hint"]
-    assert err["example"]["arguments"] == {"url": "https://example.com/article"}
+    assert err["example"]["arguments"] == {"url": "https://ioconnex.dev/trust"}
 
 
 def test_unknown_tool_error_has_structured_form(client):

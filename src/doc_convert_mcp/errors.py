@@ -68,7 +68,7 @@ TOOL_USAGE: dict[str, str] = {
     ),
     "url_to_clean_text": (
         'url_to_clean_text takes {"url": "<public http(s) URL>"}. '
-        'Example: {"url": "https://example.com/article"}. '
+        'Example: {"url": "https://ioconnex.dev/trust"}. '
         "Private, loopback, and other non-public hosts are rejected."
     ),
 }
@@ -115,7 +115,7 @@ TOOL_PARAM_GUIDANCE: dict[str, dict[str, tuple[str, str]]] = {
     "url_to_clean_text": {
         "url": (
             "must be a public http(s) URL string of 1-4096 characters",
-            '"https://example.com/article"',
+            '"https://ioconnex.dev/trust"',
         ),
     },
 }
@@ -227,7 +227,7 @@ TOOL_EXAMPLE_ARGUMENTS: dict[str, dict] = {
     "ocr_image": {"image_base64": "iVBORw0KGgo...", "lang": "eng"},
     "parse_spreadsheet": {"file_base64": "UEsDBBQ...", "filename": "budget.xlsx"},
     "convert_document": {"file_base64": "JVBERi0xLjQK...", "filename": "report.pdf"},
-    "url_to_clean_text": {"url": "https://example.com/article"},
+    "url_to_clean_text": {"url": "https://ioconnex.dev/trust"},
 }
 
 SUPPORTED_METHODS: tuple[str, ...] = (

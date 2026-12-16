@@ -250,7 +250,7 @@ def url_to_clean_text(
         Field(
             min_length=1,
             max_length=4096,
-            examples=["https://example.com/article"],
+            examples=["https://ioconnex.dev/trust"],
         ),
     ],
 ) -> str:
@@ -263,7 +263,7 @@ def url_to_clean_text(
     followed up to 5 hops, and pages over 5 MB or without readable
     text return an error.
 
-    Example: {"url": "https://example.com/article"}
+    Example: {"url": "https://ioconnex.dev/trust"}
 
     Errors: a non-http(s) URL, a missing hostname, an unresolvable or
     non-public host, an HTTP error status, a timeout, an unsupported
@@ -273,7 +273,7 @@ def url_to_clean_text(
 
     Args:
         url: The http(s) URL to fetch (public host with a hostname,
-            e.g. https://example.com/page). Private/loopback hosts
+            e.g. https://ioconnex.dev/trust). Private/loopback hosts
             are rejected.
     """
     try:
