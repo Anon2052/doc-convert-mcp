@@ -910,12 +910,19 @@ def build_discovery_manifest() -> dict:
     (never an invented address).
     """
     live = x402_effective_enabled()
+    # Absolute URLs beside every path: DNS-discovery / x402-conformance
+    # P10 clients read resources[].url and find 0 routes in a path-only
+    # manifest. Host is the canonical public host (X402_PUBLIC_HOST in
+    # production), defaulting to this service's public host so the
+    # manifest is never path-only.
+    base_url = f"https://{x402_public_host() or 'convert.ioconnex.dev'}"
     tools: dict[str, dict] = {}
     for tool in TOOL_PRICES_USDC:
         rest_path = next((p for p, t in REST_TOOL_PRICES.items() if t == tool), None)
         tools[tool] = {
             "price_usdc": str(tool_price_usdc(tool)),
             "rest_path": rest_path,
+            "rest_url": f"{base_url}{rest_path}" if rest_path else None,
             "description": TOOL_DESCRIPTIONS.get(tool, tool),
         }
     networks: list[dict] = []
@@ -946,6 +953,7 @@ def build_discovery_manifest() -> dict:
         {
             "type": "http",
             "path": rest_path,
+            "url": f"{base_url}{rest_path}",
             "method": "POST",
             "tool": tool,
             "price_usdc": str(tool_price_usdc(tool)),
@@ -1602,8 +1610,21 @@ def v2_accepts_entry(requirements: dict) -> dict:
 
 
 def challenge_headers(content: dict) -> dict:
-    """x402 v2 delivery headers for a challenge body (both conventions)."""
-    encoded = base64.b64encode(json.dumps(content, separators=(",", ":")).encode()).decode()
+    """x402 v2 delivery headers for a challenge body (both conventions).
+
+    The header carries the canonical v2 object only. The v1
+    ``paymentRequirements`` block stays in the JSON body (where v1
+    clients read it; v1 has no PAYMENT-REQUIRED header) but is left
+    out of the header: it duplicates every leg's terms plus the
+    bazaar ``outputSchema`` example per v1 leg, which pushed the
+    header to 9,748 bytes on POST /paid/convert/file (10,292 on
+    /paid/mcp/convert_document) — over the 8,192-byte header budget
+    common clients/proxies enforce. Every network/asset/scheme a
+    payer needs remains in ``accepts``; ``extensions.bazaar`` stays
+    so header-only discovery still catalogs the resource.
+    """
+    header_content = {k: v for k, v in content.items() if k != "paymentRequirements"}
+    encoded = base64.b64encode(json.dumps(header_content, separators=(",", ":")).encode()).decode()
     return {"PAYMENT-REQUIRED": encoded, "WWW-Authenticate": "x402"}
 
 

@@ -286,6 +286,35 @@ class _McpRateLimitMiddleware:
         await self._app(scope, receive, send)
 
 
+class _HstsMiddleware:
+    """Strict-Transport-Security on every HTTP response.
+
+    Pure ASGI, added outermost in create_app so 402 challenges and
+    middleware-generated errors carry it too, not just route
+    responses. No includeSubDomains: this host is itself a subdomain
+    (convert.ioconnex.dev) and must not pin its siblings.
+    """
+
+    _VALUE = b"max-age=31536000"
+
+    def __init__(self, app) -> None:  # noqa: ANN001, ANN204
+        self._app = app
+
+    async def __call__(self, scope, receive, send) -> None:  # noqa: ANN001, ANN202
+        if scope.get("type") != "http":
+            await self._app(scope, receive, send)
+            return
+
+        async def send_with_hsts(message) -> None:  # noqa: ANN001, ANN202
+            if message.get("type") == "http.response.start":
+                headers = message.setdefault("headers", [])
+                if not any(k.lower() == b"strict-transport-security" for k, _ in headers):
+                    headers.append((b"strict-transport-security", self._VALUE))
+            await send(message)
+
+        await self._app(scope, receive, send_with_hsts)
+
+
 class _UploadSizeLimitMiddleware:
     """Reject oversized request bodies before the app buffers them (H-4).
 
@@ -868,6 +897,10 @@ def create_app(rate_limit: str | None = None) -> FastAPI:
 
     app.state.limiter = limiter
     app.add_middleware(SlowAPIMiddleware)
+
+    # HSTS outermost (last added = outermost in Starlette): every
+    # response, including x402 402s and rate-limit errors, carries it.
+    app.add_middleware(_HstsMiddleware)
 
     @app.get("/health")
     async def health():
