@@ -970,7 +970,7 @@ def build_discovery_manifest() -> dict:
         ),
         "service": "doc-convert-mcp",
         "icon": "https://ioconnex.dev/ioconnex-connector-icon.png",
-        "version": X402_VERSION,
+        "version": X402_V2_VERSION,
         # Challenges are emitted as true x402 v2 (PAYMENT-REQUIRED header);
         # v1 payments via X-Payment remain accepted.
         "x402_versions": list(SUPPORTED_X402_VERSIONS),

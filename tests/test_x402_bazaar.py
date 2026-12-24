@@ -69,7 +69,7 @@ def test_manifest_content_is_truthful_when_payments_disabled(monkeypatch):
     # Honesty contract: never claims live while the gate is off.
     assert manifest["x402_status"] == "implemented_but_disabled"
     assert manifest["service"] == "doc-convert-mcp"
-    assert manifest["version"] == 1
+    assert manifest["version"] == 2
     payment = manifest["payment"]
     assert payment["scheme"] == "exact"
     assert payment["network"] == "base"
